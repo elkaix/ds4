@@ -10146,6 +10146,12 @@ typedef struct {
     uint64_t cache_recoveries;
     uint64_t replayed_tokens;
     uint64_t replay_ns;
+    /* Persistent KV store health. checkpoint_saves/ns/bytes above count
+     * successful real writes; these make failed writes visible instead of
+     * leaving them observable only via disk space and scattered logs. */
+    uint64_t kv_store_attempts;
+    uint64_t kv_store_failures;
+    char last_kv_store_error[160];
 } server_stats;
 
 /* One completed request, for the /stats "recent" ring. */
@@ -11466,6 +11472,17 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
     /* Charge the save to the request and the server totals.  Runs from the
      * prefill progress callback too, so no server.mu here. */
     slot->req_store_ns += store_ns;
+    __atomic_add_fetch(&s->stats.kv_store_attempts, 1, __ATOMIC_RELAXED);
+    if (!ok) {
+        __atomic_add_fetch(&s->stats.kv_store_failures, 1, __ATOMIC_RELAXED);
+        pthread_mutex_lock(&s->mu);
+        snprintf(s->stats.last_kv_store_error,
+                 sizeof(s->stats.last_kv_store_error), "%s", err[0] ? err : "unknown");
+        pthread_mutex_unlock(&s->mu);
+        server_log(DS4_LOG_WARNING,
+                   "ds4-server: kv store failed tokens=%d reason=%s: %s",
+                   store_len, reason ? reason : "?", err[0] ? err : "unknown");
+    }
     /* ds4_kvstore_store_live_prefix_text returns true for skipped stores too
      * (below min tokens, prefix already on disk); only a real write counts. */
     if (ok && store_bytes > 0) {
@@ -15445,7 +15462,9 @@ static void format_stats_json(server *s, buf *out) {
         "\"checkpoint_save_bytes\":%llu,\"checkpoint_restores\":%llu,"
         "\"checkpoint_restore_ns\":%llu,"
         "\"cache_recoveries\":%llu,\"replayed_tokens\":%llu,"
-        "\"replay_ns\":%llu}",
+        "\"replay_ns\":%llu,"
+        "\"kv_store_attempts\":%llu,\"kv_store_failures\":%llu,"
+        "\"last_kv_store_error\":",
         (unsigned long long)st.prefill_fresh_tokens, (unsigned long long)st.prefill_compute_ns,
         (unsigned long long)st.prompt_total_ns, (unsigned long long)st.decode_tokens,
         (unsigned long long)st.decode_ns, (unsigned long long)st.first_token_ns,
@@ -15453,7 +15472,11 @@ static void format_stats_json(server *s, buf *out) {
         (unsigned long long)st.checkpoint_save_bytes, (unsigned long long)st.checkpoint_restores,
         (unsigned long long)st.checkpoint_restore_ns,
         (unsigned long long)st.cache_recoveries, (unsigned long long)st.replayed_tokens,
-        (unsigned long long)st.replay_ns);
+        (unsigned long long)st.replay_ns,
+        (unsigned long long)st.kv_store_attempts,
+        (unsigned long long)st.kv_store_failures);
+    json_escape(out, s->stats.last_kv_store_error);
+    buf_puts(out, "}");
     buf_printf(out,
         ",\"mtp\":{\"enabled\":%s,\"active\":%s,\"max_ctx\":%u,\"pos\":%d,"
         "\"cycles\":%llu,\"accepted\":%llu,\"committed\":%llu,\"rows_cycles\":%llu,"
@@ -23724,6 +23747,9 @@ static void test_stats_json_recent_and_totals(void) {
     TEST_ASSERT(strstr(json, "\"checkpoint_restores\":1") != NULL);
     TEST_ASSERT(strstr(json, "\"checkpoint_restore_ns\":5000000") != NULL);
     TEST_ASSERT(strstr(json, "\"cache_recoveries\":1") != NULL);
+    TEST_ASSERT(strstr(json, "\"kv_store_attempts\":") != NULL);
+    TEST_ASSERT(strstr(json, "\"kv_store_failures\":") != NULL);
+    TEST_ASSERT(strstr(json, "\"last_kv_store_error\":") != NULL);
     TEST_ASSERT(strstr(json, "\"replayed_tokens\":26413") != NULL);
     TEST_ASSERT(strstr(json, "\"replay_ns\":109350000000") != NULL);
     TEST_ASSERT(strstr(json, "\"frontier_loss_tokens\":26443") != NULL);
