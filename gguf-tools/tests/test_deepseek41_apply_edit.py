@@ -39,10 +39,14 @@ def write_gguf(path, tensors):
 
 
 def write_edit(path, tensors):
+    """tensors: name -> F32 array, or name -> (dtype, shape, raw bytes)."""
     header, blob = {"__metadata__": {"formula": "test"}}, b""
     for name, array in tensors.items():
-        data = np.ascontiguousarray(array, dtype="<f4").tobytes()
-        header[name] = {"dtype": "F32", "shape": list(array.shape), "data_offsets": [len(blob), len(blob) + len(data)]}
+        if isinstance(array, tuple):
+            dtype, shape, data = array
+        else:
+            dtype, shape, data = "F32", list(array.shape), np.ascontiguousarray(array, dtype="<f4").tobytes()
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [len(blob), len(blob) + len(data)]}
         blob += data
     meta = json.dumps(header).encode()
     Path(path).write_bytes(struct.pack("<Q", len(meta)) + meta + blob)
@@ -88,6 +92,21 @@ class ApplyEditTest(unittest.TestCase):
         self.assertEqual(self.tensor("blk.3.attn_q_a.weight"), self.other)
         with self.assertRaises(SystemExit):
             self.run_tool("--edit", str(self.edit))
+        self.run_tool("--revert")
+        self.assertEqual(self.gguf.read_bytes(), self.pristine)
+
+    def test_weights_replace_with_converter_decoding(self):
+        rng = np.random.default_rng(7)
+        codes = rng.integers(0, 0x7E, size=(ROWS, COLS), dtype=np.uint8) | (rng.integers(0, 2, size=(ROWS, COLS), dtype=np.uint8) << 7)
+        scales = rng.integers(120, 124, size=(ROWS // 32, COLS // 32), dtype=np.uint8)
+        weights = Path(self.dir.name) / "w.safetensors"
+        write_edit(weights, {"layers.3.attn.wo_b.weight": ("F8_E4M3", [ROWS, COLS], codes.tobytes()),
+                             "layers.3.attn.wo_b.scale": ("F8_E8M0", [ROWS // 32, COLS // 32], scales.tobytes())})
+        q = edit.NativeQuantizer(str(LIB))
+        expected = q.fp8_lut[codes] * np.repeat(np.repeat(np.ldexp(1.0, scales.astype(int) - 127), 32, 0), 32, 1)
+        self.run_tool("--weights", str(weights))
+        self.assertEqual(self.tensor("blk.3.attn_output_b.weight"), q.encode(expected.astype(np.float32), QTYPE_Q8_0))
+        self.assertEqual(self.tensor("blk.3.attn_q_a.weight"), self.other)
         self.run_tool("--revert")
         self.assertEqual(self.gguf.read_bytes(), self.pristine)
 
