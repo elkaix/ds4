@@ -13,7 +13,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import deepseek41_apply_edit as edit
-from glm53_quantize import QTYPE_Q8_0, Quantizer
+from glm53_quantize import QTYPE_Q8_0
 
 LIB = Path(edit.__file__).with_name("libds4quants.dylib" if sys.platform == "darwin" else "libds4quants.so")
 ROWS, COLS = 64, 96
@@ -38,14 +38,10 @@ def write_gguf(path, tensors):
     Path(path).write_bytes(header + payload)
 
 
-def write_edit(path, tensors):
-    """tensors: name -> F32 array, or name -> (dtype, shape, raw bytes)."""
-    header, blob = {"__metadata__": {"formula": "test"}}, b""
-    for name, array in tensors.items():
-        if isinstance(array, tuple):
-            dtype, shape, data = array
-        else:
-            dtype, shape, data = "F32", list(array.shape), np.ascontiguousarray(array, dtype="<f4").tobytes()
+def write_safetensors(path, tensors):
+    """tensors: name -> (dtype, shape, raw bytes)."""
+    header, blob = {}, b""
+    for name, (dtype, shape, data) in tensors.items():
         header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [len(blob), len(blob) + len(data)]}
         blob += data
     meta = json.dumps(header).encode()
@@ -58,14 +54,18 @@ class ApplyEditTest(unittest.TestCase):
         rng = np.random.default_rng(41)
         self.dir = tempfile.TemporaryDirectory()
         root = Path(self.dir.name)
-        q = Quantizer(str(LIB))
-        self.weight = rng.standard_normal((ROWS, COLS)).astype(np.float32)
-        self.other = q.encode(rng.standard_normal((ROWS, COLS)).astype(np.float32), QTYPE_Q8_0)
-        self.basis = np.linalg.qr(rng.standard_normal((ROWS, 2)))[0].astype(np.float32)
-        self.gguf, self.edit, self.backup = root / "m.gguf", root / "e.safetensors", root / "m.bak"
-        write_gguf(self.gguf, [("blk.3.attn_output_b.weight", q.encode(self.weight, QTYPE_Q8_0), COLS, ROWS),
+        self.q = edit.NativeQuantizer(str(LIB))
+        self.other = self.q.encode(rng.standard_normal((ROWS, COLS)).astype(np.float32), QTYPE_Q8_0)
+        self.gguf, self.weights, self.backup = root / "m.gguf", root / "w.safetensors", root / "m.bak"
+        stock = self.q.encode(rng.standard_normal((ROWS, COLS)).astype(np.float32), QTYPE_Q8_0)
+        write_gguf(self.gguf, [("blk.3.attn_output_b.weight", stock, COLS, ROWS),
                                ("blk.3.attn_q_a.weight", self.other, COLS, ROWS)])
-        write_edit(self.edit, {"basis.layer3": self.basis, "strength.layer3.attn.wo_b": np.array([0.75])})
+        sign = rng.integers(0, 2, size=(ROWS, COLS), dtype=np.uint8) << 7
+        self.codes = rng.integers(0, 0x7E, size=(ROWS, COLS), dtype=np.uint8) | sign
+        self.scales = rng.integers(120, 124, size=(ROWS // 32, COLS // 32), dtype=np.uint8)
+        write_safetensors(self.weights, {
+            "layers.3.attn.wo_b.weight": ("F8_E4M3", [ROWS, COLS], self.codes.tobytes()),
+            "layers.3.attn.wo_b.scale": ("F8_E8M0", [ROWS // 32, COLS // 32], self.scales.tobytes())})
         self.pristine = self.gguf.read_bytes()
 
     def tearDown(self):
@@ -81,37 +81,20 @@ class ApplyEditTest(unittest.TestCase):
             fp.seek(offset)
             return fp.read(nbytes)
 
-    def test_apply_matches_formula_and_revert_restores_bytes(self):
-        before = edit.q8_0_decode(self.tensor("blk.3.attn_output_b.weight"), ROWS, COLS)
-        self.run_tool("--edit", str(self.edit))
-        after = edit.q8_0_decode(self.tensor("blk.3.attn_output_b.weight"), ROWS, COLS)
-        expected = before - 0.75 * self.basis @ (self.basis.T @ before)
-        self.assertLess(np.abs(after - expected).max(), np.abs(expected).max() / 100)
-        ratio = np.linalg.norm(self.basis.T @ after) / np.linalg.norm(self.basis.T @ before)
-        self.assertAlmostEqual(ratio, 0.25, delta=0.02)
+    def test_weights_replace_with_converter_decoding_and_revert(self):
+        block_scales = np.ldexp(1.0, self.scales.astype(int) - 127)
+        expected = self.q.fp8_lut[self.codes] * np.repeat(np.repeat(block_scales, 32, 0), 32, 1)
+        self.run_tool("--weights", str(self.weights))
+        self.assertEqual(self.tensor("blk.3.attn_output_b.weight"),
+                         self.q.encode(expected.astype(np.float32), QTYPE_Q8_0))
         self.assertEqual(self.tensor("blk.3.attn_q_a.weight"), self.other)
         with self.assertRaises(SystemExit):
-            self.run_tool("--edit", str(self.edit))
-        self.run_tool("--revert")
-        self.assertEqual(self.gguf.read_bytes(), self.pristine)
-
-    def test_weights_replace_with_converter_decoding(self):
-        rng = np.random.default_rng(7)
-        codes = rng.integers(0, 0x7E, size=(ROWS, COLS), dtype=np.uint8) | (rng.integers(0, 2, size=(ROWS, COLS), dtype=np.uint8) << 7)
-        scales = rng.integers(120, 124, size=(ROWS // 32, COLS // 32), dtype=np.uint8)
-        weights = Path(self.dir.name) / "w.safetensors"
-        write_edit(weights, {"layers.3.attn.wo_b.weight": ("F8_E4M3", [ROWS, COLS], codes.tobytes()),
-                             "layers.3.attn.wo_b.scale": ("F8_E8M0", [ROWS // 32, COLS // 32], scales.tobytes())})
-        q = edit.NativeQuantizer(str(LIB))
-        expected = q.fp8_lut[codes] * np.repeat(np.repeat(np.ldexp(1.0, scales.astype(int) - 127), 32, 0), 32, 1)
-        self.run_tool("--weights", str(weights))
-        self.assertEqual(self.tensor("blk.3.attn_output_b.weight"), q.encode(expected.astype(np.float32), QTYPE_Q8_0))
-        self.assertEqual(self.tensor("blk.3.attn_q_a.weight"), self.other)
+            self.run_tool("--weights", str(self.weights))
         self.run_tool("--revert")
         self.assertEqual(self.gguf.read_bytes(), self.pristine)
 
     def test_dry_run_writes_nothing(self):
-        self.run_tool("--edit", str(self.edit), "--dry-run")
+        self.run_tool("--weights", str(self.weights), "--dry-run")
         self.assertEqual(self.gguf.read_bytes(), self.pristine)
         self.assertFalse(self.backup.exists())
 
@@ -121,7 +104,7 @@ class ApplyEditTest(unittest.TestCase):
         raw[directory_type:directory_type + 4] = struct.pack("<I", 1)
         self.gguf.write_bytes(bytes(raw))
         with self.assertRaises(SystemExit):
-            self.run_tool("--edit", str(self.edit), "--dry-run")
+            self.run_tool("--weights", str(self.weights), "--dry-run")
 
 
 if __name__ == "__main__":
