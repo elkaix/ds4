@@ -6,6 +6,7 @@ so a fine-tune that changes a few matrices can be used without downloading
 its shards. Set HF_TOKEN for gated repositories.
 """
 import argparse
+import concurrent.futures
 import json
 import os
 import re
@@ -33,26 +34,31 @@ def main(argv=None):
     parser.add_argument("--revision", default="main")
     parser.add_argument("--names", required=True, help="regular expression matched against whole tensor names")
     parser.add_argument("--out", required=True)
+    parser.add_argument("--jobs", type=int, default=16, help="parallel range requests")
     args = parser.parse_args(argv)
     base = f"https://huggingface.co/{args.repo}/resolve/{args.revision}/"
     weight_map = json.loads(fetch(base + "model.safetensors.index.json"))["weight_map"]
     selected = sorted(name for name in weight_map if re.fullmatch(args.names, name))
     if not selected:
         sys.exit("hf-fetch-tensors: no tensor matches --names")
-    header, chunks, offset = {"__metadata__": {"repo": args.repo, "revision": args.revision}}, [], 0
     shard_headers = {}
-    for name in selected:
-        shard = weight_map[name]
-        if shard not in shard_headers:
-            size = struct.unpack("<Q", fetch(base + shard, 0, 8))[0]
-            shard_headers[shard] = (8 + size, json.loads(fetch(base + shard, 8, 8 + size)))
-        data_start, shard_header = shard_headers[shard]
-        info = shard_header[name]
-        start, end = info["data_offsets"]
-        chunks.append(fetch(base + shard, data_start + start, data_start + end))
-        header[name] = {"dtype": info["dtype"], "shape": info["shape"], "data_offsets": [offset, offset + end - start]}
-        offset += end - start
-        print(f"{name}: {info['dtype']} {info['shape']} from {shard}", flush=True)
+    for shard in sorted({weight_map[name] for name in selected}):
+        size = struct.unpack("<Q", fetch(base + shard, 0, 8))[0]
+        shard_headers[shard] = (8 + size, json.loads(fetch(base + shard, 8, 8 + size)))
+
+    def fetch_tensor(name):
+        data_start, shard_header = shard_headers[weight_map[name]]
+        start, end = shard_header[name]["data_offsets"]
+        return fetch(base + weight_map[name], data_start + start, data_start + end)
+
+    header, offset = {"__metadata__": {"repo": args.repo, "revision": args.revision}}, 0
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        chunks = list(pool.map(fetch_tensor, selected))
+    for name, chunk in zip(selected, chunks):
+        info = shard_headers[weight_map[name]][1][name]
+        header[name] = {"dtype": info["dtype"], "shape": info["shape"], "data_offsets": [offset, offset + len(chunk)]}
+        offset += len(chunk)
+        print(f"{name}: {info['dtype']} {info['shape']} from {weight_map[name]}", flush=True)
     blob = json.dumps(header).encode()
     blob += b" " * ((-len(blob)) % 8)
     tmp = args.out + ".part"
