@@ -27,11 +27,11 @@ static int check_dispatch(void) {
     const uint32_t saved = ds4_gpu_stream_expert_cache_configured_count();
     ds4_gpu_set_ssd_streaming(true);
     const uint32_t remaining[] = {1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65,
-        127, 128, 255, 256, 257, 511, 512, 513, 1023, 1024,
+        127, 128, 255, 256, 257, 511, 512, 513, 767, 768, 1023, 1024,
         2047, 2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193,
         16383, 16384, 16385, 32767, 32768, 32769, 65536};
     const uint32_t cold[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        1, 1, 1, 256, 257, 511, 512, 513, 1023, 1024,
+        1, 1, 1, 256, 257, 511, 512, 513, 767, 768, 1023, 1024,
         2047, 2048, 2048, 2048, 4096, 4096, 6144, 8192, 8192,
         14336, 16384, 16384, 30720, 32768, 32768, 32768};
     _Static_assert(sizeof(remaining) == sizeof(cold), "prefill dispatch table sizes");
@@ -42,7 +42,8 @@ static int check_dispatch(void) {
             for (size_t i = 0; i < sizeof(remaining) / sizeof(*remaining); i++) {
                 uint32_t expected = cold[i];
 #ifdef __APPLE__
-                if (warm && cache == half && remaining[i] < 1024) expected = 1;
+                const uint32_t sweep_min = (warm && cache == half) ? 768u : 256u;
+                if (warm && cache == half && remaining[i] < 768u) expected = 1;
 #endif
 #if !defined(DS4_ROCM_BUILD)
                 if (remaining[i] > 2048 && remaining[i] <= g.carry_cap && remaining[i] % 2048 >= 32)
@@ -54,14 +55,68 @@ static int check_dispatch(void) {
                         remaining[i], expected, ds41_prefill_count(&g, remaining[i]));
                 CHECK(ds41_prefill_count(&g, remaining[i]) == expected);
                 uint32_t small = 0;
-#ifndef __APPLE__
+#ifdef __APPLE__
+                if (remaining[i] >= 2 && remaining[i] < sweep_min)
+                    small = remaining[i] < 8 ? remaining[i] : 8;
+#else
                 if (remaining[i] >= 2 && remaining[i] < 256)
                     small = remaining[i] < 8 ? remaining[i] : 8;
 #endif
+                if (ds41_short_prefill_count(&g, &weights, remaining[i]) != small)
+                    fprintf(stderr, "short cache=%u warm=%u remaining=%u expected=%u actual=%u\n",
+                        cache, warm, remaining[i], small,
+                        ds41_short_prefill_count(&g, &weights, remaining[i]));
                 CHECK(ds41_short_prefill_count(&g, &weights, remaining[i]) == small);
             }
         }
     }
+#ifdef __APPLE__
+    /* Round-2 decision helpers and kill switches (P1/P2/P3/P4). */
+    ds4_gpu_set_streaming_expert_cache_budget(half);
+    g.pos = 1;
+    CHECK(ds41_prefill_count(&g, 767) == 1);
+    CHECK(ds41_prefill_count(&g, 768) == 768);
+    CHECK(ds41_prefill_count(&g, 945) == 945);
+    CHECK(ds41_short_prefill_count(&g, &weights, 767) == 8);
+    CHECK(ds41_short_prefill_count(&g, &weights, 768) == 0);
+    CHECK(setenv("DS4_METAL_DISABLE_V41_CACHE_AWARE_PREFILL", "1", 1) == 0);
+    CHECK(ds41_prefill_count(&g, 768) == 1);
+    CHECK(ds41_prefill_count(&g, 945) == 1);
+    CHECK(ds41_prefill_count(&g, 1023) == 1);
+    CHECK(ds41_prefill_count(&g, 1024) == 1024);
+    CHECK(ds41_short_prefill_count(&g, &weights, 945) == 8);
+    CHECK(ds41_short_prefill_count(&g, &weights, 1024) == 0);
+    CHECK(unsetenv("DS4_METAL_DISABLE_V41_CACHE_AWARE_PREFILL") == 0);
+    CHECK(setenv("DS4_METAL_DISABLE_V41_SHORT_PREFILL", "1", 1) == 0);
+    CHECK(ds41_short_prefill_count(&g, &weights, 158) == 0);
+    CHECK(ds41_short_prefill_count(&g, &weights, 767) == 0);
+    CHECK(unsetenv("DS4_METAL_DISABLE_V41_SHORT_PREFILL") == 0);
+
+    /* P2 seed budget helper: cold fills evenly, partial spreads free slots, full -> 0. */
+    CHECK(ds41_prefill_seed_budget(7822, 0, 40, 40, 384) == 195);
+    CHECK(ds41_prefill_seed_budget(7822, 6000, 40, 40, 384) == 46);
+    CHECK(ds41_prefill_seed_budget(7822, 7820, 40, 40, 384) == 1);
+    CHECK(ds41_prefill_seed_budget(7822, 7822, 40, 40, 384) == 0);
+    CHECK(ds41_prefill_seed_budget(7822, 8000, 40, 40, 384) == 0);
+    CHECK(ds41_prefill_seed_budget(0, 0, 40, 40, 384) == 0);
+    CHECK(ds41_prefill_seed_budget(20000, 0, 40, 40, 384) == 384);
+
+    /* P3 sweep minimum helper. */
+    CHECK(ds41_streaming_sweep_minimum_calc(false, true, 1, half, half, true, true) == 8);
+    CHECK(ds41_streaming_sweep_minimum_calc(true, false, 1, half, half, true, true) == 256);
+    CHECK(ds41_streaming_sweep_minimum_calc(true, true, 1, half - 1, half, true, true) == 256);
+    CHECK(ds41_streaming_sweep_minimum_calc(true, true, 1, half, half, true, true) == 768);
+    CHECK(ds41_streaming_sweep_minimum_calc(true, true, 1, half, half, false, true) == 1024);
+
+    /* P4 lazy prefill scratch helper and kill switch. */
+    CHECK(ds41_lazy_prefill_scratch_enabled(true, false));
+    CHECK(!ds41_lazy_prefill_scratch_enabled(false, false));
+    CHECK(!ds41_lazy_prefill_scratch_enabled(true, true));
+    CHECK(ds41_lazy_prefill_scratch_active(&g));
+    CHECK(setenv("DS4_METAL_DISABLE_V41_LAZY_PREFILL_SCRATCH", "1", 1) == 0);
+    CHECK(!ds41_lazy_prefill_scratch_active(&g));
+    CHECK(unsetenv("DS4_METAL_DISABLE_V41_LAZY_PREFILL_SCRATCH") == 0);
+#endif
     g.pos = 0;
 #if !defined(DS4_ROCM_BUILD)
     CHECK(ds41_prefill_count(&g, 2079) == 2048);

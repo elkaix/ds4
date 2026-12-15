@@ -578,6 +578,25 @@ int ds4_gpu_stream_expert_cache_seed_experts_gpu_copy(
         const int32_t                     *expert_ids,
         const uint32_t                    *expert_priorities,
         uint32_t                           n_experts);
+/* Seed into free streaming expert cache slots only (never evicting existing
+ * entries). Uses the active V4.1 prefill stage if present, else GPU copy. */
+int ds4_gpu_stream_expert_cache_seed_experts_free_slots(
+        const ds4_gpu_stream_expert_table *table,
+        const int32_t                     *expert_ids,
+        const uint32_t                    *expert_priorities,
+        uint32_t                           n_experts);
+/* Cache-aware V4.1 streaming prefill staging (double-buffered across layers):
+ * skips pread for experts already resident in the streaming expert cache and
+ * binds cached slab pointers alongside staged miss payloads. */
+int ds4_gpu_v41_prefill_cache_aware_supported(uint32_t gate_type, uint32_t down_type);
+int ds4_gpu_v41_prefill_layer_prepare_begin(const ds4_gpu_stream_expert_table *table);
+int ds4_gpu_v41_prefill_layer_prepare_wait(const ds4_gpu_stream_expert_table *table);
+void ds4_gpu_v41_prefill_layer_release(void);
+/* Release global Metal prefill-only scratch buffers (packed RHS, MoE ID map,
+ * multi-row topk scratch) when returning to decode or idle. */
+void ds4_gpu_release_prefill_scratch(void);
+/* Toggle single-host SSD-streaming active-decode GPU DVFS keepalive. */
+void ds4_gpu_stream_decode_keepalive_set(int active);
 #endif
 void ds4_gpu_print_memory_report(const char *label);
 
