@@ -7294,6 +7294,7 @@ typedef struct {
     bool guard_second_reasoning;
     bool sent_reasoning;
     bool sent_content;
+    bool buffer_tools; /* --stream-tool-buffer: send tool calls whole at finish */
     openai_tool_stream tool;
 } openai_stream;
 
@@ -8221,7 +8222,8 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
 
         if (tool) {
             st->emit_pos = (size_t)(tool - raw);
-            if (openai_tool_stream_init(&st->tool, raw, raw_len, st->emit_pos)) {
+            if (!st->buffer_tools &&
+                openai_tool_stream_init(&st->tool, raw, raw_len, st->emit_pos)) {
                 st->mode = OPENAI_STREAM_TOOL;
             } else {
                 st->mode = OPENAI_STREAM_SUPPRESS;
@@ -8264,6 +8266,24 @@ static bool openai_sse_finish_live(int fd, server *s, const request *r, const ch
               sse_done(fd, r, id, prompt_tokens, completion_tokens);
     buf_free(&b);
     return ok;
+}
+
+/* A retry restarts the assistant output, which is legal only while the client
+ * has seen none of the failed tool block. */
+static bool openai_stream_retry_ok(bool openai_live_chat, const openai_stream *st) {
+    return openai_live_chat && st->buffer_tools && !st->tool.emitted_any;
+}
+
+/* The retried decode builds new text from position 0. Keep what the client
+ * was already sent; the model may open a fresh reasoning pass. */
+static void openai_stream_restart(const request *r, openai_stream *st) {
+    const bool sent_reasoning = st->sent_reasoning, sent_content = st->sent_content;
+    const bool buffer_tools = st->buffer_tools;
+    openai_stream_free(st);
+    openai_stream_start(r, st);
+    st->sent_reasoning = sent_reasoning;
+    st->sent_content = sent_content;
+    st->buffer_tools = buffer_tools;
 }
 
 static bool request_uses_openai_live_stream(const request *r) {
@@ -10357,6 +10377,9 @@ struct server {
     bool stopping;
     /* 0 = unbounded. Waiting jobs only; the running job is not counted. */
     int max_queue_depth;
+    /* OpenAI chat streams send tool calls whole after they parse, so an
+     * invalid call can get the same model-visible retry as non-streaming. */
+    bool stream_tool_buffer;
     int clients;
     /* LOCAL PATCH */
     double started_at;
@@ -14178,7 +14201,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             ds4_tokens_free(&effective_prompt);
             return;
         }
-        if (openai_live_chat) openai_stream_start(&j->req, &openai_live);
+        if (openai_live_chat) {
+            openai_stream_start(&j->req, &openai_live);
+            openai_live.buffer_tools = s->stream_tool_buffer;
+        }
         if (responses_live_chat) {
             responses_stream_init(&j->req, &responses_live);
             responses_live.active = true;
@@ -14629,7 +14655,8 @@ decode_again:
             tool_calls_free(&test_calls);
         }
         if (!completed_truncation) {
-            if (!j->req.stream && !dsml_recovery_attempted && completion < max_tokens) {
+            if ((!j->req.stream || openai_stream_retry_ok(openai_live_chat, &openai_live)) && !dsml_recovery_attempted &&
+                completion < max_tokens) {
                 int recovery_tokens = 0;
                 char recovery_err[160] = {0};
                 server_log(DS4_LOG_WARNING,
@@ -14658,6 +14685,7 @@ decode_again:
                                 recovery_tokens);
                     buf_free(&repaired);
                     buf_free(&text);
+                    if (openai_live_chat) openai_stream_restart(&j->req, &openai_live);
                     goto decode_again;
                 }
                 finish = "error";
@@ -14780,7 +14808,7 @@ decode_again:
              * Semantic repair is intentionally avoided: if the parser cannot
              * execute the block, feed the model a tool error and the protocol
              * reminder so it owns the corrected next action. */
-            if (!j->req.stream && !dsml_recovery_attempted &&
+            if ((!j->req.stream || openai_stream_retry_ok(openai_live_chat, &openai_live)) && !dsml_recovery_attempted &&
                 strcmp(final_finish, "length") != 0 && !client_stop &&
                 completion < max_tokens) {
                 int recovery_tokens = 0;
@@ -14814,6 +14842,7 @@ decode_again:
                     free(parsed_reasoning);
                     tool_calls_free(&parsed_calls);
                     buf_free(&text);
+                    if (openai_live_chat) openai_stream_restart(&j->req, &openai_live);
                     goto decode_again;
                 }
                 final_finish = "error";
@@ -16191,6 +16220,9 @@ typedef struct {
     int batched_sessions;
     int mixed_prefill_quantum;
     int max_queue_depth;
+    /* OpenAI chat streams send tool calls whole after they parse, so an
+     * invalid call can get the same model-visible retry as non-streaming. */
+    bool stream_tool_buffer;
 } server_config;
 
 static int parse_int_arg(const char *s, const char *opt) {
@@ -16459,6 +16491,8 @@ static server_config parse_options(int argc, char **argv) {
             c.kv_cache_reject_different_quant = true;
         } else if (!strcmp(arg, "--disable-exact-dsml-tool-replay")) {
             c.disable_exact_dsml_tool_replay = true;
+        } else if (!strcmp(arg, "--stream-tool-buffer")) {
+            c.stream_tool_buffer = true;
         } else if (!strcmp(arg, "--max-queue-depth")) {
             c.max_queue_depth = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--tool-memory-max-ids")) {
@@ -16728,6 +16762,7 @@ int main(int argc, char **argv) {
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
     s.enable_cors = cfg.enable_cors;
     s.max_queue_depth = cfg.max_queue_depth;
+    s.stream_tool_buffer = cfg.stream_tool_buffer;
     /* LOCAL PATCH */
     s.started_at = now_sec();
     s.model_path = cfg.engine.model_path;
@@ -18679,6 +18714,57 @@ static void test_openai_glm_tool_stream_suppresses_raw_tool_call(void) {
     request_free(&r);
     close(sv[0]);
     close(sv[1]);
+}
+
+static void openai_buffered_tool_case(bool buffer, char **out_text, bool *retry_ok) {
+    int sv[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    r.api = API_OPENAI;
+    r.stream = true;
+    r.think_mode = DS4_THINK_NONE;
+    r.has_tools = true;
+    openai_stream st;
+    openai_stream_start(&r, &st);
+    const char *raw =
+        "Before.\n\n"
+        DS4_TOOL_CALLS_START "\n"
+        DS4_INVOKE_START " name=\"bash\">\n"
+        DS4_PARAM_START " name=\"command\" string=\"true\">pwd" DS4_PARAM_END "\n"
+        DS4_INVOKE_END "\n";
+    st.buffer_tools = buffer;
+    TEST_ASSERT(openai_sse_stream_update(sv[0], NULL, &r, "chatcmpl_buf", &st,
+                                         raw, strlen(raw), false));
+    *retry_ok = openai_stream_retry_ok(true, &st);
+    if (buffer) {
+        openai_stream_restart(&r, &st);
+        TEST_ASSERT(st.emit_pos == 0 && st.mode == OPENAI_STREAM_TEXT &&
+                    st.sent_content && st.buffer_tools);
+    }
+    shutdown(sv[0], SHUT_WR);
+    *out_text = read_socket_text(sv[1]);
+    openai_stream_free(&st);
+    request_free(&r);
+    close(sv[0]);
+    close(sv[1]);
+}
+
+/* W9: with --stream-tool-buffer no tool delta leaves before the block parses,
+ * so an invalid call can be retried; the default keeps live tool arguments. */
+static void test_openai_stream_tool_buffer_allows_retry(void) {
+    char *out = NULL;
+    bool retry_ok = false;
+    openai_buffered_tool_case(true, &out, &retry_ok);
+    TEST_ASSERT(strstr(out, "\"content\":\"Before.\"") != NULL);
+    TEST_ASSERT(strstr(out, "\"tool_calls\"") == NULL);
+    TEST_ASSERT(strstr(out, "<") == NULL);
+    TEST_ASSERT(retry_ok);
+    free(out);
+    openai_buffered_tool_case(false, &out, &retry_ok);
+    TEST_ASSERT(strstr(out, "\"tool_calls\"") != NULL);
+    TEST_ASSERT(!retry_ok);
+    free(out);
 }
 
 static void test_openai_tool_stream_waits_for_incomplete_tool_tags(void) {
@@ -24061,6 +24147,7 @@ static void ds4_server_unit_tests_run(void) {
     test_openai_tool_stream_sends_partial_arguments();
     test_openai_glm_tool_stream_suppresses_raw_tool_call();
     test_openai_tool_stream_waits_for_incomplete_tool_tags();
+    test_openai_stream_tool_buffer_allows_retry();
     test_openai_tool_stream_sends_partial_raw_arguments();
     test_openai_tool_stream_preserves_literal_entities();
     test_openai_tool_stream_holds_partial_utf8_arguments();
