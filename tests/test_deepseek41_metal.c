@@ -2284,7 +2284,85 @@ static int check_tp_attention(void) {
     return 1;
 }
 
+#ifdef __APPLE__
+/* Only the static page is mapped. The nine matrices must come from the
+ * file, even when layer two reuses the storage that held layer zero. */
+static int check_stream_layers(void) {
+    const size_t page = (size_t)getpagesize(), bytes = (1u << 20) + page;
+    const size_t size = page + 9 * bytes;
+    void *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    FILE *f = tmpfile();
+    CHECK(f && map != MAP_FAILED && ftruncate(fileno(f), (off_t)size) == 0);
+    ds4_gpu_stream_expert_table table[3];
+    enum { WIDTH = 64 };
+    float row[WIDTH], result[WIDTH];
+    for (unsigned i = 0; i < 3; i++) {
+        const uint64_t base = page + 3 * i * bytes;
+        table[i] = (ds4_gpu_stream_expert_table){
+            .model_map = map, .model_size = size, .layer = i, .n_total_expert = 2,
+            .gate_offset = base, .up_offset = base + bytes, .down_offset = base + 2 * bytes,
+            .gate_expert_bytes = bytes / 2, .down_expert_bytes = bytes / 2,
+        };
+        for (unsigned j = 0; j < 3; j++) {
+            const float value = 3 * i + j + 1;
+            const off_t off = (off_t)(base + (j + 1) * bytes - sizeof(value));
+            CHECK(pwrite(fileno(f), &value, sizeof(value), off) == sizeof(value));
+        }
+    }
+    for (unsigned j = 0; j < WIDTH; j++) row[j] = 1;
+    ds4_gpu_tensor *x = upload(row, sizeof(row)), *out = upload(NULL, sizeof(result));
+    ds4_gpu_set_ssd_streaming(true);
+    CHECK(x && out && ds4_gpu_set_model_map_range(map, size, 0, page, page));
+    CHECK(!ds4_gpu_stream_layers_open(table, fileno(f), 6 * bytes - 1, 2, 0));
+    ds4_gpu_stream_layers *s;
+    for (unsigned predict = 0; predict <= 1; predict++) {
+        s = ds4_gpu_stream_layers_open(table, fileno(f), 6 * bytes, 2, predict);
+        CHECK(s);
+        for (unsigned i = 0; i < 3; i++) {
+            CHECK(ds4_gpu_stream_layers_advance(s, i, i < 2 ? &table[i + 1] : NULL));
+            /* Miss the second expert completely on layer one, predict it
+             * correctly on layer two. Both rows always need that expert. */
+            const int32_t ids[] = {1, 1}, forecast[] = {i != 0, i != 0};
+            if (predict) CHECK(ds4_gpu_stream_layers_select(s, i, ids, forecast, 2, 1));
+            for (unsigned j = 0; j < 3; j++) {
+                const uint64_t off = table[i].gate_offset + (j + 1) * bytes - WIDTH * sizeof(row);
+                CHECK(ds4_gpu_matmul_f32_tensor(out, map, size, off, WIDTH, WIDTH, x, 1));
+                CHECK(ds4_gpu_tensor_read(out, 0, result, sizeof(result)));
+                CHECK(result[WIDTH - 1] == (float)(3 * i + j + 1));
+            }
+        }
+        ds4_gpu_stream_layers_close(s);
+    }
+    /* A cancelled sweep must join outstanding reads before freeing storage. */
+    s = ds4_gpu_stream_layers_open(table, fileno(f), 6 * bytes, 2, 0);
+    CHECK(s);
+    ds4_gpu_stream_layers_close(s);
+    /* A failed demand read must never expose an uninitialized expert. */
+    CHECK(ftruncate(fileno(f), page + 3 * bytes - 1) == 0);
+    s = ds4_gpu_stream_layers_open(table, fileno(f), 6 * bytes, 2, 1);
+    CHECK(s && ds4_gpu_stream_layers_advance(s, 0, NULL));
+    const int32_t invalid = 2, missing = 1;
+    CHECK(!ds4_gpu_stream_layers_select(s, 0, &invalid, NULL, 1, 1));
+    CHECK(!ds4_gpu_stream_layers_select(s, 0, &missing, NULL, 1, 1));
+    ds4_gpu_stream_layers_close(s);
+    ds4_gpu_set_ssd_streaming(false);
+    ds4_gpu_tensor_free(x);
+    ds4_gpu_tensor_free(out);
+    fclose(f);
+    munmap(map, size);
+    puts("V4.1 Metal SSD layer reads, slot reuse and cancellation: PASS");
+    return 1;
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef __APPLE__
+    if (argc == 2 && !strcmp(argv[1], "--stream-layers")) {
+        const int ok = ds4_gpu_init() && check_stream_layers();
+        ds4_gpu_cleanup();
+        return ok ? 0 : 1;
+    }
+#endif
     if (argc == 2 && !strcmp(argv[1], "--embedding")) {
         const int ok = ds4_gpu_init() && check_embedding();
         ds4_gpu_cleanup();
@@ -2417,6 +2495,9 @@ int main(int argc, char **argv) {
     ok = ok && check_split_collapse();
     ok = ok && check_index_score_bf16();
     ok = ok && check_decode_topk();
+#ifdef __APPLE__
+    ok = ok && check_stream_layers();
+#endif
     ds4_gpu_cleanup();
     return ok ? 0 : 1;
 }
