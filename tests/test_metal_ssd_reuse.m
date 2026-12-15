@@ -263,52 +263,6 @@ static void guarded_fallbacks(void) {
     g_ssd_streaming_mode = 1;
 }
 
-static void check_v41_prefill_miss_planner(void) {
-    ds4_v41_prefill_miss_run runs[384];
-    uint8_t resident[384];
-    uint32_t misses = 999;
-
-    /* All resident: 0 runs, 0 misses. */
-    memset(resident, 1, sizeof(resident));
-    CHECK(ds4_v41_prefill_plan_miss_runs(resident, 384, 4, runs, 384, &misses) == 0);
-    CHECK(misses == 0);
-
-    /* All cold: 384 experts -> 96 runs of 4, contiguous stage slots. */
-    memset(resident, 0, sizeof(resident));
-    uint32_t n_runs = ds4_v41_prefill_plan_miss_runs(resident, 384, 4, runs, 384, &misses);
-    CHECK(n_runs == 96 && misses == 384);
-    for (uint32_t r = 0; r < n_runs; r++) {
-        CHECK(runs[r].first_expert == r * 4u);
-        CHECK(runs[r].first_stage == r * 4u);
-        CHECK(runs[r].count == 4u);
-    }
-
-    /* Alternating resident/missing: never coalesce across a resident expert. */
-    for (uint32_t i = 0; i < 16; i++) resident[i] = (uint8_t)(i & 1u);
-    n_runs = ds4_v41_prefill_plan_miss_runs(resident, 16, 4, runs, 384, &misses);
-    CHECK(n_runs == 8 && misses == 8);
-    for (uint32_t r = 0; r < n_runs; r++) {
-        CHECK(runs[r].first_expert == r * 2u);
-        CHECK(runs[r].first_stage == r);
-        CHECK(runs[r].count == 1u);
-    }
-
-    /* Mixed gaps: misses at 0..5, 10..11, 15 with max_run=4. */
-    memset(resident, 1, 16);
-    for (uint32_t i = 0; i <= 5; i++) resident[i] = 0;
-    resident[10] = 0; resident[11] = 0; resident[15] = 0;
-    n_runs = ds4_v41_prefill_plan_miss_runs(resident, 16, 4, runs, 384, &misses);
-    CHECK(n_runs == 4 && misses == 9);
-    CHECK(runs[0].first_expert == 0 && runs[0].first_stage == 0 && runs[0].count == 4);
-    CHECK(runs[1].first_expert == 4 && runs[1].first_stage == 4 && runs[1].count == 2);
-    CHECK(runs[2].first_expert == 10 && runs[2].first_stage == 6 && runs[2].count == 2);
-    CHECK(runs[3].first_expert == 15 && runs[3].first_stage == 8 && runs[3].count == 1);
-
-    /* Boundary inputs. */
-    CHECK(ds4_v41_prefill_plan_miss_runs(resident, 0, 4, runs, 384, &misses) == 0 && misses == 0);
-    CHECK(ds4_v41_prefill_plan_miss_runs(resident, 16, 0, runs, 384, &misses) == 0 && misses == 0);
-}
-
 int main(void) {
     @autoreleasepool {
         const uint32_t sizes[] = {1, 16, 17, 511, 512};
@@ -320,7 +274,6 @@ int main(void) {
         compare_sequence(2048, 512, 7); /* Later preparation/read failure. */
         numerical_ties();
         guarded_fallbacks();
-        check_v41_prefill_miss_planner();
         reset_cache();
         puts("Metal SSD reuse planner: PASS (CPU-only)");
     }

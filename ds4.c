@@ -41531,13 +41531,8 @@ static uint32_t ds41_carry_cap(uint32_t ctx) {
     return cap > chunk ? (uint32_t)cap : 0;
 }
 
-#define DS41_LAZY_SCRATCH(X) \
-    X(image_text_mask, (g->prefill_cap + 3u) / 4u) \
-    X(raw_prefill, (g->prefill_cap + 128u) * DS4_N_HEAD_DIM) \
-    X(index_packed, ds4_gpu_dsv41_indexer_packed_bytes(g->ctx, g->prefill_cap) / 4u) \
-    X(engram_prefetch, (g->carry_cap ? g->carry_cap : g->prefill_cap) * DS4_ENGRAM_COLS * DS4_ENGRAM_DIM)
-
 #define DS41_SCRATCH(X) \
+    X(image_text_mask, (g->prefill_cap + 3u) / 4u) \
     X(residual, DS4_N_HC * DS4_N_EMBD) \
     X(after_attn, DS4_N_HC * DS4_N_EMBD) \
     X(flat_norm, DS4_N_HC * DS4_N_EMBD) \
@@ -41545,10 +41540,12 @@ static uint32_t ds41_carry_cap(uint32_t ctx) {
     X(x, DS4_N_EMBD) X(norm, DS4_N_EMBD) X(block, DS4_N_EMBD) \
     X(qr, DS4_N_LORA_Q) X(q, DS4_N_HEAD * DS4_N_HEAD_DIM) \
     X(kv, DS4_N_HEAD_DIM) X(latent, DS4_N_HEAD_DIM) \
+    X(raw_prefill, (g->prefill_cap + 128u) * DS4_N_HEAD_DIM) \
     X(pool_kv, DS4_N_HEAD_DIM) X(pool_score, DS4_N_HEAD_DIM) \
     X(index_q, DS4_N_INDEXER_HEAD * DS4_N_INDEXER_HEAD_DIM) \
     X(index_k, DS4_N_INDEXER_HEAD_DIM) X(index_weights, DS4_N_INDEXER_HEAD) \
     X(index_scores, DS41_INDEX_BATCH * g->ctx) X(selected_comp, DS4_N_INDEXER_TOP_K) \
+    X(index_packed, ds4_gpu_dsv41_indexer_packed_bytes(g->ctx, g->prefill_cap) / 4u) \
     X(selected_kv, DS4_N_INDEXER_TOP_K * DS4_N_HEAD_DIM) \
     X(block_scores, DS41_INDEX_BATCH * ((g->ctx + 7u) / 8u)) \
     X(block_selected, DS41_INDEX_BATCH * 2048u) \
@@ -41563,12 +41560,11 @@ static uint32_t ds41_carry_cap(uint32_t ctx) {
     X(shared_mid, DS4_N_FF_EXP) X(shared, DS4_N_EMBD) \
     X(engram_rows, DS4_ENGRAM_COLS * DS4_ENGRAM_DIM) \
     X(engram_rows_b, DS4_TP_BATCH_MAX_ROWS * DS4_ENGRAM_COLS * DS4_ENGRAM_DIM) \
+    X(engram_prefetch, (g->carry_cap ? g->carry_cap : g->prefill_cap) * DS4_ENGRAM_COLS * DS4_ENGRAM_DIM) \
     X(engram_kv, (DS4_N_HC + 1u) * DS4_N_EMBD) X(logits, DS4_N_VOCAB)
 
 typedef struct {
     uint32_t ctx, pos, prefill_cap, carry_cap;
-    uint32_t scratch_rows;
-    bool carry_allocated;
 #ifdef __APPLE__
     ds4_gpu_tensor *forecast_ids;
     uint64_t forecast_last_read, forecast_read_avg;
@@ -41622,7 +41618,6 @@ typedef struct {
     ds41_dspark *dspark;
 #define DS41_FIELD(name, count) ds4_gpu_tensor *name;
     DS41_SCRATCH(DS41_FIELD)
-    DS41_LAZY_SCRATCH(DS41_FIELD)
 #undef DS41_FIELD
 } ds41_gpu_graph;
 
@@ -41643,141 +41638,6 @@ static bool ds41_read_array(const ds4_model *m, const char *key, uint32_t type,
 static bool ds41_index_bf16_on(void) { return !(ds4_gpu_v41_off() & DS4_GPU_V41_INDEX_BF16); }
 #endif
 
-static bool ds41_lazy_prefill_scratch_enabled(bool streaming, bool disable_env) {
-#if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    return streaming && !disable_env;
-#else
-    (void)streaming; (void)disable_env;
-    return false;
-#endif
-}
-
-static bool ds41_lazy_prefill_scratch_active(const ds41_gpu_graph *g) {
-    return g && ds41_lazy_prefill_scratch_enabled(
-        g->streaming, getenv("DS4_METAL_DISABLE_V41_LAZY_PREFILL_SCRATCH") != NULL);
-}
-
-static void ds41_prefill_scratch_release(ds41_gpu_graph *g) {
-    if (!g) return;
-    for (uint32_t i = 0; g->rows_view && i < g->scratch_rows; i++) {
-#define DS41_ROW_FREE(name, count) ds4_gpu_tensor_free(g->rows_view[i].name);
-        DS41_PREFILL_ROWS(DS41_ROW_FREE)
-#undef DS41_ROW_FREE
-    }
-    free(g->rows_view);
-    g->rows_view = NULL;
-    g->scratch_rows = 0;
-#define DS41_BATCH_FREE(name, count) do { ds4_gpu_tensor_free(g->batch.name); g->batch.name = NULL; } while (0);
-    DS41_PREFILL_ROWS(DS41_BATCH_FREE)
-#undef DS41_BATCH_FREE
-#define DS41_CARRY_FREE(name, count, format) do { ds4_gpu_tensor_free(g->carry.name); g->carry.name = NULL; } while (0);
-    DS41_CARRY_ROWS(DS41_CARRY_FREE)
-#undef DS41_CARRY_FREE
-    g->carry_allocated = false;
-    ds4_gpu_tensor_free(g->image_text_mask); g->image_text_mask = NULL;
-    ds4_gpu_tensor_free(g->raw_prefill);     g->raw_prefill = NULL;
-    ds4_gpu_tensor_free(g->index_packed);    g->index_packed = NULL;
-    ds4_gpu_tensor_free(g->engram_prefetch); g->engram_prefetch = NULL;
-    ds4_gpu_tensor_free(g->prefill_tokens);  g->prefill_tokens = NULL;
-    free(g->prefill_ids);
-    g->prefill_ids = NULL;
-#if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    ds4_gpu_release_prefill_scratch();
-#endif
-}
-
-static bool ds41_prefill_scratch_ensure(ds41_gpu_graph *g, uint32_t need_rows,
-                                        bool need_carry, bool need_engram_prefetch,
-                                        bool need_prefill_ids) {
-    if (!g || !need_rows || need_rows > g->prefill_cap) return false;
-    const bool want_carry = need_carry && g->carry_cap != 0;
-    if (g->scratch_rows < need_rows) {
-        for (uint32_t i = 0; g->rows_view && i < g->scratch_rows; i++) {
-#define DS41_ROW_FREE(name, count) ds4_gpu_tensor_free(g->rows_view[i].name);
-            DS41_PREFILL_ROWS(DS41_ROW_FREE)
-#undef DS41_ROW_FREE
-        }
-        free(g->rows_view);
-        g->rows_view = NULL;
-        g->scratch_rows = 0;
-#define DS41_BATCH_FREE(name, count) do { ds4_gpu_tensor_free(g->batch.name); g->batch.name = NULL; } while (0);
-        DS41_PREFILL_ROWS(DS41_BATCH_FREE)
-#undef DS41_BATCH_FREE
-        ds4_gpu_tensor_free(g->image_text_mask); g->image_text_mask = NULL;
-        ds4_gpu_tensor_free(g->raw_prefill);     g->raw_prefill = NULL;
-        ds4_gpu_tensor_free(g->index_packed);    g->index_packed = NULL;
-        ds4_gpu_tensor_free(g->prefill_tokens);  g->prefill_tokens = NULL;
-
-        g->rows_view = calloc(need_rows, sizeof(*g->rows_view));
-        g->prefill_tokens = ds4_gpu_tensor_alloc((uint64_t)need_rows * sizeof(int32_t));
-        g->image_text_mask = ds4_gpu_tensor_alloc_managed((uint64_t)((need_rows + 3u) / 4u) * sizeof(float));
-        g->raw_prefill = ds4_gpu_tensor_alloc((uint64_t)(need_rows + 128u) * DS4_N_HEAD_DIM * sizeof(float));
-        const uint64_t idx_packed_words = ds4_gpu_dsv41_indexer_packed_bytes(g->ctx, need_rows) / 4u;
-        g->index_packed = ds4_gpu_tensor_alloc((uint64_t)(idx_packed_words ? idx_packed_words : 1u) * sizeof(float));
-        if (!g->rows_view || !g->prefill_tokens || !g->image_text_mask ||
-            !g->raw_prefill || !g->index_packed) {
-            goto fail;
-        }
-#define DS41_BATCH_ALLOC(name, count) \
-        if (!(g->batch.name = (!strcmp(#name, "engram_rows") || !strcmp(#name, "selected_comp") ? \
-                ds4_gpu_tensor_alloc_managed : ds4_gpu_tensor_alloc)( \
-                    (uint64_t)(count) * need_rows * 4u))) goto fail;
-        DS41_PREFILL_STORAGE(DS41_BATCH_ALLOC)
-        if (g->prefill_alias) {
-#define DS41_BATCH_ALIAS(name, count, parent, offset) \
-            if (!(g->batch.name = ds4_gpu_tensor_view(g->batch.parent, \
-                (uint64_t)(offset) * need_rows * 4u, \
-                (uint64_t)(count) * need_rows * 4u))) goto fail;
-            DS41_BATCH_ALIAS(engram_kv, (DS4_N_HC + 1u) * DS4_N_EMBD, q, 0)
-            DS41_BATCH_ALIAS(flat_norm, DS4_N_HC * DS4_N_EMBD, q, 0)
-            DS41_BATCH_ALIAS(experts, DS4_N_EXPERT_USED * DS4_N_EMBD, q, 0)
-            DS41_BATCH_ALIAS(gate, DS4_N_EXPERT_USED * DS4_N_FF_EXP, heads, 0)
-            DS41_BATCH_ALIAS(up, DS4_N_EXPERT_USED * DS4_N_FF_EXP, heads,
-                             DS4_N_EXPERT_USED * DS4_N_FF_EXP)
-            DS41_BATCH_ALIAS(shared_gate, DS4_N_FF_EXP, low, 0)
-            DS41_BATCH_ALIAS(shared_up, DS4_N_FF_EXP, low, DS4_N_FF_EXP)
-            DS41_BATCH_ALIAS(shared_mid, DS4_N_FF_EXP, low, 2u * DS4_N_FF_EXP)
-            DS41_BATCH_ALIAS(shared, DS4_N_EMBD, x, 0)
-            DS41_BATCH_ALIAS(routed, DS4_N_EMBD, block, 0)
-#undef DS41_BATCH_ALIAS
-        } else { DS41_PREFILL_ALIASES(DS41_BATCH_ALLOC) }
-#undef DS41_BATCH_ALLOC
-        g->scratch_rows = need_rows;
-#define DS41_BATCH_VIEW(name, count) \
-        for (uint32_t i = 0; i < need_rows; i++) \
-            if (!(g->rows_view[i].name = ds4_gpu_tensor_view(g->batch.name, \
-                    (uint64_t)i * (count) * 4u, (uint64_t)(count) * 4u))) goto fail;
-        DS41_PREFILL_ROWS(DS41_BATCH_VIEW)
-#undef DS41_BATCH_VIEW
-        if (!ds4_gpu_tensor_fill_f32(g->batch.block_mask, 0,
-            (uint64_t)need_rows * ds41_candidate_mask_words((g->ctx + 7u) / 8u, g->packed_candidate_mask)))
-            goto fail;
-    }
-    if (want_carry && !g->carry_allocated) {
-#define DS41_CARRY_ALLOC(name, count, format) \
-        if (!(g->carry.name = ds4_gpu_tensor_alloc( \
-                (uint64_t)ds41_carry_storage_words(g, count, format) * g->carry_cap * sizeof(float)))) goto fail;
-        DS41_CARRY_ROWS(DS41_CARRY_ALLOC)
-#undef DS41_CARRY_ALLOC
-        g->carry_allocated = true;
-    }
-    if (need_engram_prefetch && !g->engram_prefetch) {
-        const uint64_t ep_rows = g->carry_cap ? g->carry_cap : g->prefill_cap;
-        g->engram_prefetch = ds4_gpu_tensor_alloc_managed(
-            ep_rows * DS4_ENGRAM_COLS * DS4_ENGRAM_DIM * sizeof(float));
-        if (!g->engram_prefetch) goto fail;
-    }
-    if (need_prefill_ids && !g->prefill_ids) {
-        g->prefill_ids = malloc((size_t)(g->carry_cap ? g->carry_cap : g->prefill_cap) *
-                                sizeof(*g->prefill_ids));
-        if (!g->prefill_ids) goto fail;
-    }
-    return true;
-fail:
-    ds41_prefill_scratch_release(g);
-    return false;
-}
-
 static void ds41_graph_free(ds41_gpu_graph *g) {
     if (!g) return;
 #ifdef __APPLE__
@@ -41792,7 +41652,17 @@ static void ds41_graph_free(ds41_gpu_graph *g) {
     ds4_gpu_tensor_free(g->selected_half);
     ds4_gpu_tensor_free(g->route_weights_half);
     ds4_gpu_tensor_free(g->rope_tab);
-    ds41_prefill_scratch_release(g);
+    for (uint32_t i = 0; g->rows_view && i < g->prefill_cap; i++) {
+#define DS41_ROW_FREE(name, count) ds4_gpu_tensor_free(g->rows_view[i].name);
+        DS41_PREFILL_ROWS(DS41_ROW_FREE)
+#undef DS41_ROW_FREE
+    }
+#define DS41_BATCH_FREE(name, count) ds4_gpu_tensor_free(g->batch.name);
+    DS41_PREFILL_ROWS(DS41_BATCH_FREE)
+#undef DS41_BATCH_FREE
+#define DS41_CARRY_FREE(name, count, format) ds4_gpu_tensor_free(g->carry.name);
+    DS41_CARRY_ROWS(DS41_CARRY_FREE)
+#undef DS41_CARRY_FREE
     for (uint32_t i = 0; i < 2; i++) {
         ds4_engram_table_close(&g->table[i]);
         ds4_gpu_tensor_free(g->engram_q_norm[i]);
@@ -41811,6 +41681,9 @@ static void ds41_graph_free(ds41_gpu_graph *g) {
     DS41_SCRATCH(DS41_FREE)
 #undef DS41_FREE
     free(g->token_map);
+    free(g->prefill_ids);
+    free(g->rows_view);
+    ds4_gpu_tensor_free(g->prefill_tokens);
     memset(g, 0, sizeof(*g));
     g->table[0].fd = g->table[1].fd = -1;
 }
@@ -41833,7 +41706,6 @@ static uint64_t ds41_graph_bytes(uint32_t ctx) {
     floats += (uint64_t)2 * 2 * DS4_N_EMBD * DS4_N_HC;
 #define DS41_COUNT(name, count) floats += (count);
     DS41_SCRATCH(DS41_COUNT)
-    DS41_LAZY_SCRATCH(DS41_COUNT)
 #undef DS41_COUNT
 #define DS41_BATCH_COUNT(name, count) floats += (uint64_t)(count) * g->prefill_cap;
     DS41_PREFILL_STORAGE(DS41_BATCH_COUNT)
@@ -41936,7 +41808,11 @@ static DS4_MAYBE_UNUSED bool ds41_graph_alloc(ds41_gpu_graph *g, const ds4_model
     g->streaming = streaming;
     g->tp_world = 1;
     g->token_map = malloc((size_t)DS4_N_VOCAB * sizeof(uint32_t));
-    if (!g->token_map) goto fail;
+    g->prefill_ids = malloc((size_t)(g->carry_cap ? g->carry_cap : g->prefill_cap) *
+                            sizeof(*g->prefill_ids));
+    g->rows_view = calloc(g->prefill_cap, sizeof(*g->rows_view));
+    g->prefill_tokens = ds4_gpu_tensor_alloc((uint64_t)g->prefill_cap * sizeof(int32_t));
+    if (!g->token_map || !g->prefill_ids || !g->rows_view || !g->prefill_tokens) goto fail;
     g->engram.token_map = g->token_map;
     g->engram.vocab_size = DS4_N_VOCAB;
     g->engram.compressed_vocab_size = required_u32(m, "deepseek41.engram.compressed_vocab_size");
@@ -41986,12 +41862,53 @@ static DS4_MAYBE_UNUSED bool ds41_graph_alloc(ds41_gpu_graph *g, const ds4_model
     if (ds41_index_bf16_on() && !(g->index_bf16_flag = ds4_gpu_tensor_alloc(sizeof(uint32_t)))) goto fail;
 #endif
 #define DS41_ALLOC(name, count) \
-    if (!(g->name = ds4_gpu_tensor_alloc( \
+    if (!(g->name = (!strcmp(#name, "engram_prefetch") || !strcmp(#name, "image_text_mask") ? \
+            ds4_gpu_tensor_alloc_managed : ds4_gpu_tensor_alloc)( \
                 (uint64_t)((count) != 0 ? (count) : 1u) * sizeof(float)))) goto fail;
     DS41_SCRATCH(DS41_ALLOC)
 #undef DS41_ALLOC
-    if (!ds41_lazy_prefill_scratch_active(g) &&
-        !ds41_prefill_scratch_ensure(g, g->prefill_cap, g->carry_cap != 0, true, true)) goto fail;
+#define DS41_BATCH_ALLOC(name, count) \
+    if (!(g->batch.name = (!strcmp(#name, "engram_rows") || !strcmp(#name, "selected_comp") ? \
+            ds4_gpu_tensor_alloc_managed : ds4_gpu_tensor_alloc)( \
+                (uint64_t)(count) * g->prefill_cap * 4u))) goto fail;
+    DS41_PREFILL_STORAGE(DS41_BATCH_ALLOC)
+    /* Engram projection ends before HC normalization. HC normalization
+     * precedes Q projection or follows attention; routed expert outputs are
+     * produced only after attention has consumed Q. The attention output
+     * projection consumes heads/low before FFN; FFN normalization consumes x
+     * before shared-down, and the routed sum may replace the old block. */
+    if (g->prefill_alias) {
+#define DS41_BATCH_ALIAS(name, count, parent, offset) \
+        if (!(g->batch.name = ds4_gpu_tensor_view(g->batch.parent, \
+            (uint64_t)(offset) * g->prefill_cap * 4u, \
+            (uint64_t)(count) * g->prefill_cap * 4u))) goto fail;
+        DS41_BATCH_ALIAS(engram_kv, (DS4_N_HC + 1u) * DS4_N_EMBD, q, 0)
+        DS41_BATCH_ALIAS(flat_norm, DS4_N_HC * DS4_N_EMBD, q, 0)
+        DS41_BATCH_ALIAS(experts, DS4_N_EXPERT_USED * DS4_N_EMBD, q, 0)
+        DS41_BATCH_ALIAS(gate, DS4_N_EXPERT_USED * DS4_N_FF_EXP, heads, 0)
+        DS41_BATCH_ALIAS(up, DS4_N_EXPERT_USED * DS4_N_FF_EXP, heads,
+                         DS4_N_EXPERT_USED * DS4_N_FF_EXP)
+        DS41_BATCH_ALIAS(shared_gate, DS4_N_FF_EXP, low, 0)
+        DS41_BATCH_ALIAS(shared_up, DS4_N_FF_EXP, low, DS4_N_FF_EXP)
+        DS41_BATCH_ALIAS(shared_mid, DS4_N_FF_EXP, low, 2u * DS4_N_FF_EXP)
+        DS41_BATCH_ALIAS(shared, DS4_N_EMBD, x, 0)
+        DS41_BATCH_ALIAS(routed, DS4_N_EMBD, block, 0)
+#undef DS41_BATCH_ALIAS
+    } else { DS41_PREFILL_ALIASES(DS41_BATCH_ALLOC) }
+#undef DS41_BATCH_ALLOC
+#define DS41_BATCH_VIEW(name, count) \
+    for (uint32_t i = 0; i < g->prefill_cap; i++) \
+        if (!(g->rows_view[i].name = ds4_gpu_tensor_view(g->batch.name, \
+                (uint64_t)i * (count) * 4u, (uint64_t)(count) * 4u))) goto fail;
+    DS41_PREFILL_ROWS(DS41_BATCH_VIEW)
+#undef DS41_BATCH_VIEW
+    if (!ds4_gpu_tensor_fill_f32(g->batch.block_mask, 0,
+        (uint64_t)g->prefill_cap * ds41_candidate_mask_words((g->ctx + 7u) / 8u, g->packed_candidate_mask))) goto fail;
+#define DS41_CARRY_ALLOC(name, count, format) \
+    if (g->carry_cap && !(g->carry.name = ds4_gpu_tensor_alloc( \
+            (uint64_t)ds41_carry_storage_words(g, count, format) * g->carry_cap * sizeof(float)))) goto fail;
+    DS41_CARRY_ROWS(DS41_CARRY_ALLOC)
+#undef DS41_CARRY_ALLOC
 #ifndef __APPLE__
     g->engram_reader = ds4_engram_reader_create();
 #endif
@@ -42020,7 +41937,6 @@ fail:
     return false;
 }
 #undef DS41_SCRATCH
-#undef DS41_LAZY_SCRATCH
 
 static bool ds41_bf16(ds4_gpu_tensor *x, uint32_t width) {
     return ds4_gpu_dsv41_quantize(x, width, 1, DS4_V41_BF16) != 0;
@@ -43836,12 +43752,12 @@ static bool ds41_attention_batch(ds41_gpu_graph *g, const ds4_model *m,
     } else if (n_comp < DS4_N_INDEXER_TOP_K) {
         ok = ds4_gpu_attention_decode_mixed_batch_heads_tensor(b->heads, m->map, m->size,
             sinks, b->q, g->raw_prefill, g->compressed[owner], 0, NULL, 0,
-            count, start, n_raw, g->scratch_rows + 128u, 0, n_comp, 128, ratio,
+            count, start, n_raw, g->prefill_cap + 128u, 0, n_comp, 128, ratio,
             heads, DS4_N_HEAD_DIM);
     } else {
         ok = ds4_gpu_attention_indexed_mixed_batch_heads_tensor(b->heads, m->map, m->size,
             sinks, b->q, g->raw_prefill, g->compressed[owner], 0,
-            b->selected_comp, count, start, n_raw, g->scratch_rows + 128u, 0, n_comp,
+            b->selected_comp, count, start, n_raw, g->prefill_cap + 128u, 0, n_comp,
             DS4_N_INDEXER_TOP_K, 128, ratio, heads, DS4_N_HEAD_DIM);
     }
     if (!ok) return false;
@@ -44051,7 +43967,7 @@ static bool ds41_router_batch(ds41_gpu_graph *g, const ds4_model *m,
  * ds41_moe_expand_batch, which folds it into the expand. */
 static bool ds41_moe_batch(ds41_gpu_graph *g, const ds4_model *m,
                            const ds4_layer_weights *l, uint32_t il, uint32_t count,
-                           bool shared_owner, bool shared_down, bool force_resident) {
+                           bool shared_owner, bool shared_down) {
     ds41_prefill_row *b = &g->batch;
     const uint64_t gate_row = routed_expert_row_bytes(l->ffn_gate_exps);
     const uint64_t down_row = routed_expert_row_bytes(l->ffn_down_exps);
@@ -44104,7 +44020,7 @@ static bool ds41_moe_batch(ds41_gpu_graph *g, const ds4_model *m,
             gate_row * DS4_N_FF_EXP, gate_row, down_row * DS4_N_EMBD, down_row,
             DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EMBD, b->selected, b->route_weights,
             DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_SWIGLU_CLAMP_EXP, b->norm,
-            il, count, &mid_f16, force_resident)) &&
+            il, count, &mid_f16, !g->verify_prefix)) &&
         (!shared_owner || (!balance_shared && g->tp_rank != (il & 1u)) ||
             ds4_gpu_add_tensor(b->routed, b->routed, b->shared, count * DS4_N_EMBD)) &&
         ds41_sum_partial_batch(g, b->routed, il, DS4_TP_GATE_FFN, count);
@@ -44199,8 +44115,6 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
     g->score_selected_blocks = g->tp_world == 1 &&
         !getenv("DS4_V41_DISABLE_CANDIDATE_SCORING") &&
         !getenv("DS4_METAL_DISABLE_V41_SCORE_ROWS4");
-    const bool decode_keepalive = g->streaming && logits && g->tp_world == 1u;
-    if (decode_keepalive) ds4_gpu_stream_decode_keepalive_set(1);
 #endif
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
         const ds4_layer_weights *l = &w->layer[il];
@@ -44246,9 +44160,6 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
             (il == 0 || (il + 1u) % flush_layers == 0))
             ok = ds4_gpu_flush_commands() != 0;
     }
-#ifdef __APPLE__
-    if (decode_keepalive) ds4_gpu_stream_decode_keepalive_set(0);
-#endif
     g->score_selected_blocks = false;
     g->scalar_decode = false;
     g->rope_tab_pos = 0;
@@ -44273,41 +44184,14 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
     return true;
 }
 
-static DS4_MAYBE_UNUSED uint32_t ds41_prefill_seed_budget(uint32_t configured_budget,
-                                         uint32_t current_entries,
-                                         uint32_t n_layer,
-                                         uint32_t remaining_layers,
-                                         uint32_t n_expert) {
-    if (!configured_budget || !n_layer || !remaining_layers ||
-        current_entries >= configured_budget)
-        return 0;
-    const uint32_t free_slots = configured_budget - current_entries;
-    uint32_t per_layer = configured_budget / n_layer;
-    if (!per_layer) per_layer = 1u;
-    const uint32_t fair = (free_slots + remaining_layers - 1u) / remaining_layers;
-    uint32_t target = fair < per_layer ? fair : per_layer;
-    if (target > free_slots) target = free_slots;
-    if (target > n_expert) target = n_expert;
-    return target;
-}
-
-/* Seed from the current mapped layer (or active cache-aware stage), avoiding a
- * second disk pass. When preserving the warm decode cache (default), seed only
- * into free cache slots so prefill never evicts decode-hot experts. */
+/* Seed from the current mapped layer, avoiding a second disk pass. Recent
+ * routes take precedence over the rest of the prompt's popular experts. */
 static bool ds41_prefill_seed(ds41_gpu_graph *g, const ds4_model *m,
-                             const ds4_layer_weights *l, uint32_t il, uint32_t count,
-                             bool from_stage) {
+                             const ds4_layer_weights *l, uint32_t il, uint32_t count) {
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
     if (!g->streaming || getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_CACHE_SEED")) return true;
-    const bool preserve_decode = getenv("DS4_METAL_DISABLE_V41_PRESERVE_DECODE_CACHE") == NULL;
-    const uint32_t budget = ds4_gpu_stream_expert_cache_configured_count();
-    uint32_t target = preserve_decode ?
-        ds41_prefill_seed_budget(budget,
-                                 ds4_gpu_stream_expert_cache_current_count(),
-                                 DS4_N_LAYER,
-                                 il < DS4_N_LAYER ? DS4_N_LAYER - il : 1u,
-                                 DS4_N_EXPERT) :
-        (budget / DS4_N_LAYER > DS4_N_EXPERT ? DS4_N_EXPERT : budget / DS4_N_LAYER);
+    uint32_t target = ds4_gpu_stream_expert_cache_configured_count() / DS4_N_LAYER;
+    if (target > DS4_N_EXPERT) target = DS4_N_EXPERT;
     if (!target) return true;
     const int32_t *selected = ds4_gpu_tensor_contents(g->batch.selected);
     if (!selected) return false;
@@ -44336,17 +44220,12 @@ static bool ds41_prefill_seed(ds41_gpu_graph *g, const ds4_model *m,
     const ds4_gpu_stream_expert_table table = graph_stream_expert_table_make(m, l, il,
         routed_expert_row_bytes(l->ffn_gate_exps) * DS4_N_FF_EXP,
         routed_expert_row_bytes(l->ffn_down_exps) * DS4_N_EMBD);
-    if (preserve_decode && from_stage) {
-        return ds4_gpu_stream_expert_cache_seed_experts_free_slots(&table, experts, priority, n) != 0;
-    }
     if (!ds4_gpu_begin_commands()) return false;
-    const bool ok = (preserve_decode ?
-        ds4_gpu_stream_expert_cache_seed_experts_free_slots(&table, experts, priority, n) :
-        ds4_gpu_stream_expert_cache_seed_experts_gpu_copy(&table, experts, priority, n)) != 0;
+    const bool ok = ds4_gpu_stream_expert_cache_seed_experts_gpu_copy(&table, experts, priority, n) != 0;
     const bool ended = ds4_gpu_end_commands() != 0;
     return ended && ok;
 #else
-    (void)g; (void)m; (void)l; (void)il; (void)count; (void)from_stage;
+    (void)g; (void)m; (void)l; (void)il; (void)count;
     return true;
 #endif
 }
@@ -44359,53 +44238,25 @@ static bool ds41_tp_batch_enabled(const ds41_gpu_graph *g) {
         !getenv("DS4_METAL_DISABLE_V41_BATCH_HC"));
 }
 
-static uint32_t ds41_streaming_sweep_minimum_calc(bool streaming, bool warm,
-                                                  uint32_t tp_world,
-                                                  uint32_t configured_cache,
-                                                  uint32_t half_experts,
-                                                  bool cache_aware_on,
-                                                  bool tp_small_prefill) {
-    /* Resident appends do not pay for an SSD layer sweep. In particular,
-     * the server's 128-token mixed quantum must not become scalar prefill. */
-    if (!streaming && tp_world == 1u) return 8u;
-    uint32_t minimum = 256u;
-#ifdef __APPLE__
-    if (tp_world == 2u && tp_small_prefill) minimum = 32u;
-    /* With at least half the experts cached, warm short appends beat a full
-     * disk sweep. With cache-aware sweeps enabled (~49% SSD read), the
-     * crossover drops from 1024 to 768 tokens. */
-    if (streaming && warm && tp_world == 1u && configured_cache >= half_experts)
-        minimum = cache_aware_on ? 768u : 1024u;
-#else
-    (void)warm; (void)configured_cache; (void)half_experts;
-    (void)cache_aware_on; (void)tp_small_prefill;
-#endif
-    return minimum;
-}
-
-static uint32_t ds41_streaming_sweep_minimum(const ds41_gpu_graph *g) {
-#if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    const bool cache_aware_on = !g->quality &&
-        getenv("DS4_METAL_DISABLE_V41_CACHE_AWARE_PREFILL") == NULL &&
-        getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_ADDR_TABLE") == NULL;
-    return ds41_streaming_sweep_minimum_calc(
-        g->streaming, g->pos != 0u, g->tp_world,
-        ds4_gpu_stream_expert_cache_configured_count(),
-        DS4_N_LAYER * DS4_N_EXPERT / 2u,
-        cache_aware_on,
-        getenv("DS4_METAL_DISABLE_V41_TP_SMALL_PREFILL") == NULL);
-#else
-    return ds41_streaming_sweep_minimum_calc(
-        g->streaming, g->pos != 0u, g->tp_world, 0u,
-        DS4_N_LAYER * DS4_N_EXPERT / 2u, false, false);
-#endif
-}
-
 static uint32_t ds41_prefill_count(const ds41_gpu_graph *g, uint32_t remaining) {
     /* TP batches use the bulk protocol; row-gate ablations stay token-major. */
     if (!ds41_tp_batch_enabled(g) || g->imatrix ||
         getenv("DS4_METAL_DISABLE_V41_LAYER_PREFILL")) return 1;
-    const uint32_t minimum = ds41_streaming_sweep_minimum(g);
+    uint32_t minimum = 256u;
+#ifdef __APPLE__
+    minimum = g->tp_world == 2 &&
+        !getenv("DS4_METAL_DISABLE_V41_TP_SMALL_PREFILL") ? 32u : 256u;
+#endif
+    /* Resident appends do not pay for an SSD layer sweep. In particular,
+     * the server's 128-token mixed quantum must not become scalar prefill. */
+    if (!g->streaming && g->tp_world == 1) minimum = 8u;
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    /* With at least half the experts cached, warm short appends beat a full
+     * disk sweep. Leave a token-major tail to warm the following decode too. */
+    if (g->streaming && g->pos &&
+        ds4_gpu_stream_expert_cache_configured_count() >= DS4_N_LAYER * DS4_N_EXPERT / 2u)
+        minimum = 1024u;
+#endif
     if (remaining < minimum) return 1;
 #if !defined(DS4_ROCM_BUILD)
 #ifdef __APPLE__
@@ -44736,14 +44587,6 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
     const bool decoder_suffix = suffix_all || (wide && total_count >= suffix_rows &&
         !getenv("DS4_METAL_DISABLE_V41_DECODER_SUFFIX"));
     if ((encoder_only || resume_encoder) && !decoder_suffix) return false;
-    const bool overlap_engram = total_count >= 1024u &&
-        !getenv("DS4_METAL_DISABLE_V41_ENGRAM_PREFETCH") &&
-        !getenv("DS4_METAL_DISABLE_V41_BATCH_ENGRAM");
-    uint32_t need_rows = total_count < encoder_chunk ? total_count : encoder_chunk;
-    if ((decoder_suffix || encoder_only) && need_rows < (g->prefill_cap < 2048u ? g->prefill_cap : 2048u))
-        need_rows = g->prefill_cap < 2048u ? g->prefill_cap : 2048u;
-    if (!ds41_prefill_scratch_ensure(g, need_rows, wide, overlap_engram, true))
-        return false;
     uint32_t (*ids)[2][DS4_ENGRAM_COLS] = g->prefill_ids;
     ds4_engram_history next_history = g->history;
     if (!ds41_hash_tokens(g, &next_history, tokens, total_count, &ids[0][0][0]))
@@ -44755,37 +44598,14 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
      * decode cache from it before advancing to the next layer. */
     row.streaming = false;
     ds41_engram_prefetch engram_prefetch = {0};
+    const bool overlap_engram = total_count >= 1024u &&
+        !getenv("DS4_METAL_DISABLE_V41_ENGRAM_PREFETCH") &&
+        !getenv("DS4_METAL_DISABLE_V41_BATCH_ENGRAM");
     const bool pipeline_engram = overlap_engram &&
         !getenv("DS4_METAL_DISABLE_V41_ENGRAM_PIPELINE");
     bool engram_prefetched = overlap_engram &&
         ds41_engram_prefetch_start(&engram_prefetch, g, 0, total_count);
     bool ok = !g->streaming || metal_graph_stream_map_token(m, w);
-    bool cache_aware_prefill = false;
-#if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    const uint32_t sweep_end_layer = encoder_only ? 20u : DS4_N_LAYER;
-    if (ok && g->streaming && g->tp_world == 1u && !g->quality &&
-        !g->encoder_resident && batch_moe &&
-        ds4_gpu_v41_prefill_cache_aware_supported(w->layer[0].ffn_gate_exps->type,
-                                                  w->layer[0].ffn_down_exps->type)) {
-        cache_aware_prefill = true;
-        for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-            const ds4_layer_weights *lw = &w->layer[il];
-            if (lw->ffn_gate_exps->type != DS4_TENSOR_IQ2_XXS ||
-                lw->ffn_up_exps->type != DS4_TENSOR_IQ2_XXS ||
-                lw->ffn_down_exps->type != DS4_TENSOR_Q2_K) {
-                cache_aware_prefill = false;
-                break;
-            }
-        }
-    }
-    if (ok && cache_aware_prefill) {
-        const ds4_gpu_stream_expert_table t0_tbl = graph_stream_expert_table_make(m,
-            &w->layer[0], 0u,
-            routed_expert_row_bytes(w->layer[0].ffn_gate_exps) * DS4_N_FF_EXP,
-            routed_expert_row_bytes(w->layer[0].ffn_down_exps) * DS4_N_EMBD);
-        if (!ds4_gpu_v41_prefill_layer_prepare_begin(&t0_tbl)) ok = false;
-    }
-#endif
     metal_graph_stream_prepare_slot prepare = {0};
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
         if (cancel && cancel(cancel_ud)) { ok = false; break; }
@@ -44803,70 +44623,51 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
             ds41_engram_prefetch_start(&engram_prefetch, g, 1, total_count);
         const double t0 = profile ? now_sec() : 0;
         if (g->streaming) {
-#if defined(__APPLE__) && !defined(DS4_NO_GPU)
-            if (cache_aware_prefill) {
-                const ds4_gpu_stream_expert_table cur_tbl = graph_stream_expert_table_make(m,
+#ifdef __APPLE__
+            const uint32_t first_count = total_count < encoder_chunk ? total_count : encoder_chunk;
+            if (!g->encoder_resident || il >= 20)
+                ok = metal_graph_stream_prepare_join_layer(NULL, m, w, il, first_count,
+                        false, true, false, false, &prepare, 1);
+#endif
+#ifdef DS4_ROCM_BUILD
+            /* Keep full expert layers out of the static tensor cache. The
+             * two bounded layer slots are already reserved by admission. */
+            if (ok) ok = metal_graph_stream_map_layer_decode(m, w, il);
+            if (ok) {
+                const ds4_gpu_stream_expert_table table = graph_stream_expert_table_make(m,
                     &w->layer[il], il,
                     routed_expert_row_bytes(w->layer[il].ffn_gate_exps) * DS4_N_FF_EXP,
                     routed_expert_row_bytes(w->layer[il].ffn_down_exps) * DS4_N_EMBD);
-                ok = ds4_gpu_v41_prefill_layer_prepare_wait(&cur_tbl) != 0;
-                if (ok) ok = metal_graph_stream_map_layer_decode(m, w, il);
-                if (ok && il + 1u < sweep_end_layer) {
-                    const ds4_gpu_stream_expert_table next_tbl = graph_stream_expert_table_make(m,
-                        &w->layer[il + 1u], il + 1u,
-                        routed_expert_row_bytes(w->layer[il + 1u].ffn_gate_exps) * DS4_N_FF_EXP,
-                        routed_expert_row_bytes(w->layer[il + 1u].ffn_down_exps) * DS4_N_EMBD);
-                    ok = ds4_gpu_v41_prefill_layer_prepare_begin(&next_tbl) != 0;
-                }
-            } else
-#endif
-            {
-#ifdef __APPLE__
-                const uint32_t first_count = total_count < encoder_chunk ? total_count : encoder_chunk;
-                if (!g->encoder_resident || il >= 20)
-                    ok = metal_graph_stream_prepare_join_layer(NULL, m, w, il, first_count,
-                            false, true, false, false, &prepare, 1);
-#endif
-#ifdef DS4_ROCM_BUILD
-                /* Keep full expert layers out of the static tensor cache. The
-                 * two bounded layer slots are already reserved by admission. */
-                if (ok) ok = metal_graph_stream_map_layer_decode(m, w, il);
-                if (ok) {
-                    const ds4_gpu_stream_expert_table table = graph_stream_expert_table_make(m,
-                        &w->layer[il], il,
-                        routed_expert_row_bytes(w->layer[il].ffn_gate_exps) * DS4_N_FF_EXP,
-                        routed_expert_row_bytes(w->layer[il].ffn_down_exps) * DS4_N_EMBD);
-                    ok = ds4_gpu_stream_expert_cache_load_layer(&table) != 0;
-                }
+                ok = ds4_gpu_stream_expert_cache_load_layer(&table) != 0;
+            }
 #else
-                if (ok) ok = metal_graph_stream_map_layer(m, w, il);
+            if (ok) ok = metal_graph_stream_map_layer(m, w, il);
 #endif
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
-                /* File-ordered selected reads are the default. Whole-layer
-                 * prefetch trades unused weight reads for overlap; retain it as
-                 * an explicit option for other storage/workload combinations. */
-                if (ok && total_count >= 2048u &&
-                    getenv("DS4_CUDA_ENABLE_SSD_PREFETCH") != NULL) {
-                    const ds4_gpu_stream_expert_table current = graph_stream_expert_table_make(m,
-                        &w->layer[il], il,
-                        routed_expert_row_bytes(w->layer[il].ffn_gate_exps) * DS4_N_FF_EXP,
-                        routed_expert_row_bytes(w->layer[il].ffn_down_exps) * DS4_N_EMBD);
-                    ds4_gpu_stream_expert_table next = {0};
-                    const bool more = il + 1u < (encoder_only ? 20u : DS4_N_LAYER);
-                    if (more) next = graph_stream_expert_table_make(m, &w->layer[il + 1u], il + 1u,
-                        routed_expert_row_bytes(w->layer[il + 1u].ffn_gate_exps) * DS4_N_FF_EXP,
-                        routed_expert_row_bytes(w->layer[il + 1u].ffn_down_exps) * DS4_N_EMBD);
-                    (void)ds4_gpu_stream_expert_cache_prefetch(&current, more ? &next : NULL);
-                }
+            /* File-ordered selected reads are the default. Whole-layer
+             * prefetch trades unused weight reads for overlap; retain it as
+             * an explicit option for other storage/workload combinations. */
+            if (ok && total_count >= 2048u &&
+                getenv("DS4_CUDA_ENABLE_SSD_PREFETCH") != NULL) {
+                const ds4_gpu_stream_expert_table current = graph_stream_expert_table_make(m,
+                    &w->layer[il], il,
+                    routed_expert_row_bytes(w->layer[il].ffn_gate_exps) * DS4_N_FF_EXP,
+                    routed_expert_row_bytes(w->layer[il].ffn_down_exps) * DS4_N_EMBD);
+                ds4_gpu_stream_expert_table next = {0};
+                const bool more = il + 1u < (encoder_only ? 20u : DS4_N_LAYER);
+                if (more) next = graph_stream_expert_table_make(m, &w->layer[il + 1u], il + 1u,
+                    routed_expert_row_bytes(w->layer[il + 1u].ffn_gate_exps) * DS4_N_FF_EXP,
+                    routed_expert_row_bytes(w->layer[il + 1u].ffn_down_exps) * DS4_N_EMBD);
+                (void)ds4_gpu_stream_expert_cache_prefetch(&current, more ? &next : NULL);
+            }
 #endif
 #ifdef __APPLE__
-                /* CUDA reads into its device cache: warming mmap would read twice. */
-                if (ok && il + 1u < (encoder_only ? 20u : DS4_N_LAYER) &&
-                    (!g->encoder_resident || il + 1u >= 20))
-                    ok = metal_graph_stream_prepare_start_if_needed(NULL, m, w, il + 1u, first_count,
-                            false, true, false, false, &prepare, 1);
+            /* CUDA reads into its device cache: warming mmap would read twice. */
+            if (ok && il + 1u < (encoder_only ? 20u : DS4_N_LAYER) &&
+                (!g->encoder_resident || il + 1u >= 20))
+                ok = metal_graph_stream_prepare_start_if_needed(NULL, m, w, il + 1u, first_count,
+                        false, true, false, false, &prepare, 1);
 #endif
-            }
         }
         const double t_map = profile ? now_sec() : 0;
         /* Keep the decoder suffix's established matrix partitions; unlike
@@ -45057,7 +44858,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                 }
             }
             if (ok && batch_moe) {
-                ok = ds41_moe_batch(g, m, &w->layer[il], il, count, false, true, true);
+                ok = ds41_moe_batch(g, m, &w->layer[il], il, count, false, true);
                 DS41_STAGE("shared/routed ffn");
                 if (ok && batch_hc) {
                     ok = ds4_gpu_add_tensor(active.block, active.routed, active.shared, count * DS4_N_EMBD) &&
@@ -45087,7 +44888,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
             if (g->tp_world == 2 && ds4_gpu_tp_failed()) ok = false;
             const double t_done = profile ? now_sec() : 0;
             if (ok && !encoder_only && off + count == total_count)
-                ok = ds41_prefill_seed(g, m, &w->layer[il], il, count, cache_aware_prefill);
+                ok = ds41_prefill_seed(g, m, &w->layer[il], il, count);
             if (engram_prefetched && ds41_engram_layer(il) && off + count == total_count &&
                 !ds41_engram_prefetch_join(&engram_prefetch, !ok)) ok = false;
             if (profile)
@@ -45115,9 +44916,6 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
         g->plan_rows = 0;
     }
     if (!ds41_engram_prefetch_join(&engram_prefetch, !ok)) ok = false;
-#if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    if (cache_aware_prefill) ds4_gpu_v41_prefill_layer_release();
-#endif
 #ifdef DS4_ROCM_BUILD
     if (g->streaming && !ds4_gpu_stream_expert_cache_release_layer_cache()) ok = false;
 #endif
@@ -45176,50 +44974,14 @@ static bool ds41_cuda_row_batch_supported(const ds41_gpu_graph *g, const ds4_wei
 #endif
 }
 
-static DS4_MAYBE_UNUSED bool ds41_metal_row_batch_supported(const ds41_gpu_graph *g, const ds4_weights *w) {
-#if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    if (!g->streaming || g->tp_world != 1u || g->quality || g->imatrix || g->image_count ||
-        g->prefill_cap < DS4_TP_BATCH_MAX_ROWS ||
-        getenv("DS4_METAL_DISABLE_V41_SHORT_PREFILL") ||
-        getenv("DS4_METAL_DISABLE_V41_LAYER_PREFILL") ||
-        getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_BATCH_SELECTED_ADDR") ||
-        getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_ADDR_TABLE") ||
-        getenv("DS4_METAL_DISABLE_ROUTED_PAIR_SWIGLU_FUSION") ||
-        getenv("DS4_METAL_MOE_WRITE_CLAMPED_ACT") ||
-        ds4_gpu_stream_expert_cache_configured_count() < DS4_N_EXPERT)
-        return false;
-    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-        const ds4_layer_weights *l = &w->layer[il];
-        if (!l->ffn_gate_exps || !l->ffn_up_exps || !l->ffn_down_exps ||
-            l->ffn_gate_exps->type != DS4_TENSOR_IQ2_XXS ||
-            l->ffn_up_exps->type != DS4_TENSOR_IQ2_XXS ||
-            l->ffn_down_exps->type != DS4_TENSOR_Q2_K) return false;
-    }
-    return true;
-#else
-    (void)g; (void)w;
-    return false;
-#endif
-}
-
 static uint32_t ds41_short_prefill_count(const ds41_gpu_graph *g, const ds4_weights *w,
                                         uint32_t remaining) {
-    if (remaining < 2u || getenv("DS4_METAL_DISABLE_V41_LAYER_PREFILL"))
-        return 0;
-#if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    if (ds41_metal_row_batch_supported(g, w)) {
-        const uint32_t sweep_min = ds41_streaming_sweep_minimum(g);
-        if (remaining >= sweep_min) return 0;
-        return remaining < DS4_TP_BATCH_MAX_ROWS ? remaining : DS4_TP_BATCH_MAX_ROWS;
-    }
-    return 0;
-#else
-    if (remaining >= 256u || !ds41_cuda_row_batch_supported(g, w))
+    if (remaining < 2u || remaining >= 256u ||
+        getenv("DS4_METAL_DISABLE_V41_LAYER_PREFILL") || !ds41_cuda_row_batch_supported(g, w))
         return 0;
     if (g->tp_world == 2 && (!ds41_tp_batch_enabled(g) ||
         getenv("DS4_METAL_DISABLE_V41_TP_SMALL_PREFILL"))) return 0;
     return remaining < DS4_TP_BATCH_MAX_ROWS ? remaining : DS4_TP_BATCH_MAX_ROWS;
-#endif
 }
 
 static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs, const int *tokens, int count,
@@ -45232,9 +44994,6 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
     ds41_gpu_graph *g = ds41_batch_workspace(graphs, count);
     if (!g) return false;
     const uint32_t rows = (uint32_t)count;
-    if (!ds41_prefill_scratch_ensure(g, rows <= DS4_TP_BATCH_MAX_ROWS ? DS4_TP_BATCH_MAX_ROWS : rows,
-                                     false, false, false))
-        return false;
     /* Rows among the first prefill_rows continue the previous row when both
      * belong to one sequence (the same graph, or verify row graphs sharing
      * its caches).  Each run of such rows is one prompt or verify segment;
@@ -45391,8 +45150,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
         if (ok && !expanded) ok = ds41_sum_partial_batch(g, active.block, il, DS4_TP_GATE_ATTN, rows) &&
             ds4_gpu_dsv41_quantize(active.block, DS4_N_EMBD, rows, DS4_V41_BF16);
         if (ok) ok = ds41_after_attention_batch(&active, model, l, rows, expanded) &&
-            ds41_moe_batch(g, model, l, il, rows, shared_owner, !expanded,
-                           !g->streaming && !g->verify_prefix) &&
+            ds41_moe_batch(g, model, l, il, rows, shared_owner, !expanded) &&
             (expanded ? ds41_moe_expand_batch(&active, model, l, rows) :
              ((shared_owner ? ds4_gpu_tensor_copy(active.block, 0, active.routed, 0,
                   (uint64_t)rows * DS4_N_EMBD * sizeof(float)) :
@@ -45459,11 +45217,6 @@ static bool ds41_graph_short_prefill(ds41_gpu_graph *g, const ds4_model *m,
                                     const ds4_weights *w, const int *tokens, uint32_t count) {
     if (!g->valid || count < 2u || count > DS4_TP_BATCH_MAX_ROWS ||
         g->pos > g->ctx || count > g->ctx - g->pos) return false;
-    if (!ds41_prefill_scratch_ensure(g, DS4_TP_BATCH_MAX_ROWS, false, false, false))
-        return false;
-    void *selection = ds4_gpu_tensor_contents(g->batch.selected_comp);
-    if (!selection) return false;
-    memset(selection, 0xff, (size_t)count * DS4_N_INDEXER_TOP_K * sizeof(int32_t));
     ds41_gpu_graph *graphs[DS4_TP_BATCH_MAX_ROWS];
     for (uint32_t i = 0; i < count; i++) graphs[i] = g;
     bool ok = ds4_gpu_begin_commands() && ds41_graph_step_batch(graphs, tokens,
@@ -80488,7 +80241,6 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                 ds41_graph_step(g, &e->model, &e->weights, prompt->v[i], NULL);
             if (!ok) {
                 ds41_encoder_release(g, &e->model, &encoder);
-                if (ds41_lazy_prefill_scratch_active(g)) ds41_prefill_scratch_release(g);
                 s->checkpoint_valid = false;
                 if (ds4_session_cancelled(s)) {
                     snprintf(err, errlen, "interrupted");
@@ -80511,7 +80263,6 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             }
         }
         ds41_encoder_release(g, &e->model, &encoder);
-        if (ds41_lazy_prefill_scratch_active(g)) ds41_prefill_scratch_release(g);
         if (decoder_pending) {
             s->checkpoint_valid = false;
             g->valid = false;
