@@ -831,6 +831,8 @@ typedef struct {
     bool ignore_eos;
     int cache_read_tokens;
     int cache_write_tokens;
+    /* Generated tokens sampled inside the thinking block, </think> included. */
+    int reasoning_tokens;
     ds4_think_mode think_mode;
     bool has_tools;
     bool prompt_preserves_reasoning;
@@ -7172,9 +7174,11 @@ static void append_openai_usage_json(buf *b, const request *r,
      * cache hits. */
     buf_printf(b,
                "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
-               "\"prompt_tokens_details\":{\"cached_tokens\":%d,\"cache_write_tokens\":%d}}",
+               "\"prompt_tokens_details\":{\"cached_tokens\":%d,\"cache_write_tokens\":%d},"
+               "\"completion_tokens_details\":{\"reasoning_tokens\":%d}}",
                prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
-               cached_tokens, cache_write_tokens);
+               cached_tokens, cache_write_tokens,
+               clamp_usage_tokens(r ? r->reasoning_tokens : 0, completion_tokens));
 }
 
 static bool sse_usage_chunk(int fd, const request *r, const char *id,
@@ -8749,10 +8753,11 @@ static void append_responses_usage_json(buf *b, const request *r,
     cache_write_tokens = clamp_usage_tokens(cache_write_tokens, input_tokens - cached_tokens);
     buf_printf(b,
         "{\"input_tokens\":%d,\"input_tokens_details\":{\"cached_tokens\":%d,\"cache_write_tokens\":%d},"
-        "\"output_tokens\":%d,\"output_tokens_details\":{\"reasoning_tokens\":0},"
+        "\"output_tokens\":%d,\"output_tokens_details\":{\"reasoning_tokens\":%d},"
         "\"total_tokens\":%d}",
         input_tokens, cached_tokens, cache_write_tokens,
-        output_tokens, input_tokens + output_tokens);
+        output_tokens, clamp_usage_tokens(r ? r->reasoning_tokens : 0, output_tokens),
+        input_tokens + output_tokens);
 }
 
 static bool responses_sse_completed(int fd, const request *r,
@@ -14339,6 +14344,7 @@ decode_again:
             trace_piece(s, trace_id, piece, piece_len);
             buf_append(&text, piece, piece_len);
             const bool was_thinking = thinking.inside;
+            if (was_thinking) j->req.reasoning_tokens++;
             if (!dsml_decode_state_is_tool(dsml_tracker.decode))
                 thinking_state_feed(&thinking, piece, piece_len);
             if (j->req.kind == REQ_CHAT && j->req.has_tools) {
@@ -18282,6 +18288,7 @@ static void test_openai_stream_usage_reports_cache_details(void) {
     r.stream_include_usage = true;
     r.cache_read_tokens = 7;
     r.cache_write_tokens = 3;
+    r.reasoning_tokens = 5; /* clamped to completion_tokens */
 
     TEST_ASSERT(sse_done(sv[0], &r, "chatcmpl_usage", 10, 2));
     shutdown(sv[0], SHUT_WR);
@@ -18293,6 +18300,7 @@ static void test_openai_stream_usage_reports_cache_details(void) {
     TEST_ASSERT(strstr(out, "\"prompt_tokens_details\":{") != NULL);
     TEST_ASSERT(strstr(out, "\"cached_tokens\":7") != NULL);
     TEST_ASSERT(strstr(out, "\"cache_write_tokens\":3") != NULL);
+    TEST_ASSERT(strstr(out, "\"completion_tokens_details\":{\"reasoning_tokens\":2}") != NULL);
     TEST_ASSERT(strstr(out, "data: [DONE]") != NULL);
 
     free(out);
@@ -18350,6 +18358,7 @@ static void test_responses_usage_reports_cache_details(void) {
     r.api = API_RESPONSES;
     r.cache_read_tokens = 7;
     r.cache_write_tokens = 3;
+    r.reasoning_tokens = 1;
 
     int sv[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -18368,6 +18377,7 @@ static void test_responses_usage_reports_cache_details(void) {
     TEST_ASSERT(strstr(out, "\"cached_tokens\":7") != NULL);
     TEST_ASSERT(strstr(out, "\"cache_write_tokens\":3") != NULL);
     TEST_ASSERT(strstr(out, "\"output_tokens\":2") != NULL);
+    TEST_ASSERT(strstr(out, "\"output_tokens_details\":{\"reasoning_tokens\":1}") != NULL);
     TEST_ASSERT(strstr(out, "\"total_tokens\":12") != NULL);
 
     free(out);
