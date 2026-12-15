@@ -52,7 +52,10 @@ export function delta<T extends object>(cur: T | undefined, base: T | null | und
   const a = cur as Record<string, number>;
   const b = base as Record<string, number>;
   const out: Record<string, number> = {};
-  for (const k of Object.keys(a)) out[k] = Math.max(0, (a[k] ?? 0) - (b[k] ?? 0));
+  for (const k of Object.keys(a)) {
+    if (typeof a[k] !== "number") continue;
+    out[k] = Math.max(0, a[k] - (typeof b[k] === "number" ? b[k] : 0));
+  }
   return out as T;
 }
 

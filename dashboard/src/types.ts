@@ -42,6 +42,10 @@ export interface Totals {
   cache_recoveries: number;
   replayed_tokens: number;
   replay_ns: number;
+  kv_store_attempts?: number;
+  kv_store_failures?: number;
+  /** Text, not a counter: delta() skips it. */
+  last_kv_store_error?: string;
 }
 
 /** Speculative-decode (multi-token prediction) state + cumulative cycle counters. */
@@ -132,6 +136,7 @@ export interface Stats {
   swap_used_mb?: number;
   tensor_route?: string;
   requests: number;
+  queue_dropped_disconnected?: number;
   prefill_cancelled: number;
   prompt_tokens: number;
   cached_tokens: number;

@@ -141,7 +141,8 @@ export function App() {
   const turnNs = last ? last.prompt_ns + last.first_token_ns + last.decode_ns : undefined;
   const storeAlarm = !!last && last.store_ns > 1e9;
   const kvWarnings = kv?.warnings ?? [];
-  const kvWarn = kvWarnings.some((w) => w.level === "warn");
+  const kvStoreFailures = T?.kv_store_failures ?? 0;
+  const kvWarn = kvWarnings.some((w) => w.level === "warn") || kvStoreFailures > 0;
 
   const isHealthy = !error && failures === 0;
   const statusText = error ? "Unreachable" : !stats ? "Connecting" : livePrefill ? "Prefilling" : stats.busy ? "Generating" : "Healthy";
@@ -149,22 +150,22 @@ export function App() {
   // Build Cache Paths rows from live stats
   const cacheRows = useMemo(() => {
     const defaultPaths = [
-      { path: "Memory · token", requests: counters ? counters.hits : 6, tone: "primary" as const },
-      { path: "Memory · text", requests: 0, tone: undefined },
-      { path: "Thinking visible", requests: 0, tone: undefined },
-      { path: "Tool visible", requests: 0, tone: undefined },
-      { path: "Responses visible", requests: 0, tone: undefined },
-      { path: "Responses tool output", requests: 0, tone: undefined },
-      { path: "Anthropic tool output", requests: 0, tone: undefined },
-      { path: "Disk · text", requests: 0, tone: undefined },
-      { path: "Cold (no cache)", requests: counters ? counters.cold : 1, tone: "muted" as const },
-    ];
+      { path: "Memory · token", source: "memory-token", tone: "primary" as const },
+      { path: "Memory · text", source: "memory-text", tone: undefined },
+      { path: "Memory · rewind", source: "memory-rewind", tone: undefined },
+      { path: "Thinking visible", source: "thinking-visible", tone: undefined },
+      { path: "Responses visible", source: "responses-visible", tone: undefined },
+      { path: "Responses tool output", source: "responses-tool-output", tone: undefined },
+      { path: "Anthropic tool output", source: "anthropic-tool-output", tone: undefined },
+      { path: "Disk · text", source: "disk-text", tone: undefined },
+      { path: "Cold (no cache)", source: "none", tone: "muted" as const },
+    ].map((r) => ({ ...r, requests: recent.filter((x) => x.source === r.source).length }));
     const total = defaultPaths.reduce((a, b) => a + b.requests, 0) || 1;
     return defaultPaths.map((r) => ({
       ...r,
       share: Math.round((r.requests * 100) / total),
     }));
-  }, [counters]);
+  }, [recent]);
 
   const filteredCacheRows = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -349,11 +350,14 @@ export function App() {
               </InfoCard>
 
               <InfoCard id="sec-anomalies" title="Anomalies" actionIcon="shield">
-                <HealthRow label="Dropped on disconnect" value="0" />
+                <HealthRow label="Dropped on disconnect" value={num(stats?.queue_dropped_disconnected)} warn={(stats?.queue_dropped_disconnected ?? 0) > 0} />
                 <HealthRow label="Prefill cancelled" value={num(counters?.cancelled)} warn={(counters?.cancelled ?? 0) > 0} />
                 <HealthRow label="Swap growth" value={gibDelta(swapDelta)} warn={swapDelta != null && swapDelta > 50} />
                 <HealthRow label="Checkpoint stalls" value={storeAlarm ? "1" : "0"} warn={storeAlarm} />
-                <HealthRow label="KV disk cache" value={kvWarn ? `${kvWarnings.filter((w) => w.level === "warn").length} warning(s)` : "ok"} warn={kvWarn} />
+                <HealthRow label="KV disk cache" value={kvStoreFailures > 0 ? `${kvStoreFailures} failed store(s)` : kvWarn ? `${kvWarnings.filter((w) => w.level === "warn").length} warning(s)` : "ok"} warn={kvWarn} />
+                {kvStoreFailures > 0 && stats?.totals?.last_kv_store_error && (
+                  <ul className="kvNotes"><li className="warn">{stats.totals.last_kv_store_error}</li></ul>
+                )}
                 {kvWarnings.length > 0 && (
                   <ul className="kvNotes">
                     {kvWarnings.map((w) => (
