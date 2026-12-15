@@ -10115,6 +10115,7 @@ typedef struct {
  * piggybacks on decisions the request path already makes. */
 typedef struct {
     uint64_t requests;
+    uint64_t queue_dropped_disconnected;
     uint64_t prefill_cancelled;
     uint64_t cache_hits;
     uint64_t cache_cold;
@@ -13882,8 +13883,6 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     if (cached > 0) s->stats.cache_hits++; else s->stats.cache_cold++;
     s->stats.prompt_tokens += (uint64_t)prompt_tokens;
     s->stats.cached_tokens += (uint64_t)(cached > 0 ? cached : 0);
-    if (prompt_tokens > cached)
-        s->stats.prefill_fresh_tokens += (uint64_t)(prompt_tokens - cached);
     pthread_mutex_unlock(&s->mu);
     /* OpenAI usage details: the reusable prefix is a cache read, while the
      * effective prompt suffix evaluated by ds4_session_sync() is written into
@@ -14077,8 +14076,12 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         pthread_mutex_lock(&s->mu);
         if (prompt_tokens > cached && prefill_sec > 0.0)
             s->stats.last_prefill_tps = (double)(prompt_tokens - cached) / prefill_sec;
-        if (prompt_tokens > cached)
+        /* Count fresh tokens with their compute time, only for completed
+         * prefills: a cancelled one would inflate the prefill rate. */
+        if (prompt_tokens > cached) {
+            s->stats.prefill_fresh_tokens += (uint64_t)(prompt_tokens - cached);
             s->stats.prefill_compute_ns += (uint64_t)(t_sync_sec * 1e9);
+        }
         s->stats.prompt_total_ns += (uint64_t)((t_prompt_done - t_enter) * 1e9);
         pthread_mutex_unlock(&s->mu);
     }
@@ -15371,6 +15374,8 @@ static void format_stats_json(server *s, buf *out) {
         memcpy(recent, s->recent, (size_t)recent_len * sizeof(*recent));
     }
     pthread_mutex_unlock(&s->mu);
+    st.kv_store_attempts = __atomic_load_n(&s->stats.kv_store_attempts, __ATOMIC_RELAXED);
+    st.kv_store_failures = __atomic_load_n(&s->stats.kv_store_failures, __ATOMIC_RELAXED);
     st.checkpoint_saves = __atomic_load_n(&s->stats.checkpoint_saves, __ATOMIC_RELAXED);
     st.checkpoint_save_ns = __atomic_load_n(&s->stats.checkpoint_save_ns, __ATOMIC_RELAXED);
     st.checkpoint_save_bytes = __atomic_load_n(&s->stats.checkpoint_save_bytes, __ATOMIC_RELAXED);
@@ -15430,7 +15435,7 @@ static void format_stats_json(server *s, buf *out) {
         "\"tensor_route\":\"%s\","
         "\"requests\":%llu,"
         "\"queue_rejected\":0,"
-        "\"queue_dropped_disconnected\":0,"
+        "\"queue_dropped_disconnected\":%llu,"
         "\"prefill_cancelled\":%llu,"
         "\"prompt_tokens\":%llu,"
         "\"cached_tokens\":%llu,"
@@ -15451,6 +15456,7 @@ static void format_stats_json(server *s, buf *out) {
         swap_mb,
         stats_gpu_tensor_route(),
         (unsigned long long)st.requests,
+        (unsigned long long)st.queue_dropped_disconnected,
         (unsigned long long)st.prefill_cancelled,
         (unsigned long long)st.prompt_tokens,
         (unsigned long long)st.cached_tokens,
@@ -15495,7 +15501,7 @@ static void format_stats_json(server *s, buf *out) {
         (unsigned long long)st.replay_ns,
         (unsigned long long)st.kv_store_attempts,
         (unsigned long long)st.kv_store_failures);
-    json_escape(out, s->stats.last_kv_store_error);
+    json_escape(out, st.last_kv_store_error);
     buf_puts(out, "}");
     buf_printf(out,
         ",\"mtp\":{\"enabled\":%s,\"active\":%s,\"max_ctx\":%u,\"pos\":%d,"
@@ -15875,6 +15881,7 @@ static void server_cancel_job(server *s, job *j) {
         detached = true;
         break;
     }
+    if (detached) s->stats.queue_dropped_disconnected++;
     if (!detached && s->batched_mode) {
         for (int i = 0; i < s->slot_count; i++) {
             server_slot *slot = &s->slots[i];
@@ -22078,6 +22085,7 @@ static void test_cancel_unlinks_queued_jobs(void) {
     TEST_ASSERT(tail.done);
     TEST_ASSERT(s.head == NULL);
     TEST_ASSERT(s.tail == NULL);
+    TEST_ASSERT(s.stats.queue_dropped_disconnected == 3);
 
     test_cancel_job_destroy(&tail);
     test_cancel_job_destroy(&middle);
@@ -23722,6 +23730,9 @@ static void test_stats_json_recent_and_totals(void) {
     s.ctx_size = 262144;
     s.slot_count = 0;
     s.stats.requests = 2;
+    s.stats.queue_dropped_disconnected = 4;
+    snprintf(s.stats.last_kv_store_error, sizeof(s.stats.last_kv_store_error),
+             "session has no valid checkpoint to stage");
     s.stats.prompt_tokens = 300;
     s.stats.cached_tokens = 100;
     s.stats.generated_tokens = 50;
@@ -23842,6 +23853,8 @@ static void test_stats_json_recent_and_totals(void) {
     }
     /* Existing monitor keys must remain. */
     TEST_ASSERT(strstr(json, "\"requests\":2") != NULL);
+    TEST_ASSERT(strstr(json, "\"queue_dropped_disconnected\":4") != NULL);
+    TEST_ASSERT(strstr(json, "\"last_kv_store_error\":\"session has no valid checkpoint to stage\"") != NULL);
     TEST_ASSERT(strstr(json, "\"rss_mb\"") != NULL);
     TEST_ASSERT(strstr(json, "\"last_prefill_tps\"") != NULL);
     TEST_ASSERT(strstr(json, "\"last_decode_tps\"") != NULL);
