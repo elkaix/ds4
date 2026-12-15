@@ -11856,7 +11856,6 @@ static id<MTLBuffer>       g_stream_decode_ka_buffer;
 static int g_stream_decode_ka_running;
 static int g_stream_decode_ka_stop;
 static int g_stream_decode_ka_active;
-static id<MTLComputePipelineState> g_stream_decode_ka_pipeline;
 
 static void *ds4_gpu_stream_decode_keepalive_thread(void *arg) {
     (void)arg;
@@ -11864,7 +11863,9 @@ static void *ds4_gpu_stream_decode_keepalive_thread(void *arg) {
             "DS4_METAL_V41_DECODE_KEEPALIVE_ITERS", 400000u, 1000u, 5000000u);
     const uint32_t tgs = (uint32_t)ds4_gpu_env_u64(
             "DS4_METAL_V41_DECODE_KEEPALIVE_TGS", 1u, 1u, 64u);
-    id<MTLComputePipelineState> pipeline = g_stream_decode_ka_pipeline;
+    id<MTLComputePipelineState> pipeline =
+        ds4_gpu_get_pipeline("kernel_dsv4_tp_keepalive");
+    if (!pipeline) return NULL;
     for (;;) {
         pthread_mutex_lock(&g_stream_decode_ka_mu);
         while (!g_stream_decode_ka_stop && !g_stream_decode_ka_active) {
@@ -11909,9 +11910,6 @@ void ds4_gpu_stream_decode_keepalive_set(int active) {
     if (!g_stream_decode_ka_running) {
         const uint32_t tgs = (uint32_t)ds4_gpu_env_u64(
                 "DS4_METAL_V41_DECODE_KEEPALIVE_TGS", 1u, 1u, 64u);
-        /* g_pipeline_cache is not thread-safe: resolve it on this thread. */
-        g_stream_decode_ka_pipeline = ds4_gpu_get_pipeline("kernel_dsv4_tp_keepalive");
-        if (!g_stream_decode_ka_pipeline) return;
         g_stream_decode_ka_queue = [g_device newCommandQueue];
         g_stream_decode_ka_buffer = [g_device newBufferWithLength:(NSUInteger)tgs * 256u * sizeof(float)
                                                           options:MTLResourceStorageModeShared];
@@ -19129,13 +19127,7 @@ int ds4_gpu_v41_prefill_cache_aware_supported(uint32_t gate_type, uint32_t down_
         gate_type != DS4_METAL_TENSOR_IQ2_XXS ||
         down_type != DS4_METAL_TENSOR_Q2_K ||
         getenv("DS4_METAL_DISABLE_V41_CACHE_AWARE_PREFILL") != NULL ||
-        getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_ADDR_TABLE") != NULL ||
-        /* The sweep maps no routed tensors, so every routed call must take a
-         * stage path: the whole-range seed copy and the generic wraps fail. */
-        getenv("DS4_METAL_DISABLE_V41_PRESERVE_DECODE_CACHE") != NULL ||
-        getenv("DS4_METAL_DISABLE_TINY_PAIR_SWIGLU_FUSION") != NULL ||
-        getenv("DS4_METAL_DISABLE_ROUTED_PAIR_SWIGLU_FUSION") != NULL ||
-        getenv("DS4_METAL_MOE_WRITE_CLAMPED_ACT") != NULL) {
+        getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_ADDR_TABLE") != NULL) {
         return 0;
     }
 #if TARGET_OS_OSX
