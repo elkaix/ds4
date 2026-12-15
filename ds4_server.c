@@ -15323,11 +15323,18 @@ static int stats_gpu_thermal_state(void) { return ds4_gpu_thermal_state(); }
 static const char *stats_gpu_tensor_route(void) { return ds4_gpu_tensor_route_name(); }
 static uint64_t stats_gpu_allocated(void) { return ds4_gpu_current_allocated_size(); }
 static uint64_t stats_gpu_working_set(void) { return ds4_gpu_recommended_working_set_size(); }
+static int stats_gpu_stream_expert_cache(ds4_gpu_stream_expert_stats *out) {
+    return ds4_gpu_stream_expert_cache_stats(out);
+}
 #else
 static int stats_gpu_thermal_state(void) { return -1; }
 static const char *stats_gpu_tensor_route(void) { return "none"; }
 static uint64_t stats_gpu_allocated(void) { return 0; }
 static uint64_t stats_gpu_working_set(void) { return 0; }
+static int stats_gpu_stream_expert_cache(ds4_gpu_stream_expert_stats *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    return 0;
+}
 #endif
 
 static const char *thermal_state_name(void) {
@@ -15523,6 +15530,47 @@ static void format_stats_json(server *s, buf *out) {
         mtp.draft_ms * 1e6, mtp.total_ms * 1e6);
     buf_printf(out, ",\"ple\":{\"mode\":\"%s\"}",
                s->engine ? ds4_engine_ple_mode(s->engine) : "off");
+    {
+        ds4_gpu_stream_expert_stats sx;
+        if (stats_gpu_stream_expert_cache(&sx) && sx.enabled) {
+            const uint64_t lookups = sx.hits + sx.misses;
+            const double hit_rate = lookups ? (double)sx.hits / (double)lookups : 0.0;
+            buf_printf(out,
+                ",\"ssd_experts\":{\"enabled\":true,\"budget\":%u,\"entries\":%u,"
+                "\"expert_bytes\":%llu,\"cache_bytes\":%llu,"
+                "\"hits\":%llu,\"misses\":%llu,\"hit_rate\":%.4f,"
+                "\"evictions\":%llu,\"buffer_allocs\":%llu,\"buffer_reuses\":%llu,"
+                "\"pread_bytes\":%llu,\"pread_ms\":%.3f,\"decode_tokens\":%llu,"
+                "\"selected_calls\":%llu,\"selected_sync_ms\":%.3f,"
+                "\"selected_copy_ms\":%.3f,\"selected_bind_ms\":%.3f,"
+                "\"load_calls\":%llu,\"load_prepare_ms\":%.3f,"
+                "\"load_pread_ms\":%.3f,\"load_install_ms\":%.3f,"
+                "\"reuse_scan_calls\":%llu,\"reuse_scan_ms\":%.3f,"
+                "\"all_resident_layers\":%llu,\"mixed_layers\":%llu,"
+                "\"all_missing_layers\":%llu,"
+                "\"handshake_layers\":%llu,\"handshake_wait_ms\":%.3f,"
+                "\"handshake_service_ms\":%.3f}",
+                sx.budget, sx.entries,
+                (unsigned long long)sx.expert_bytes, (unsigned long long)sx.cache_bytes,
+                (unsigned long long)sx.hits, (unsigned long long)sx.misses, hit_rate,
+                (unsigned long long)sx.evictions,
+                (unsigned long long)sx.buffer_allocs, (unsigned long long)sx.buffer_reuses,
+                (unsigned long long)sx.pread_bytes, sx.pread_ms,
+                (unsigned long long)sx.decode_tokens,
+                (unsigned long long)sx.selected_calls, sx.selected_sync_ms,
+                sx.selected_copy_ms, sx.selected_bind_ms,
+                (unsigned long long)sx.load_calls, sx.load_prepare_ms,
+                sx.load_pread_ms, sx.load_install_ms,
+                (unsigned long long)sx.reuse_scan_calls, sx.reuse_scan_ms,
+                (unsigned long long)sx.all_resident_layers,
+                (unsigned long long)sx.mixed_layers,
+                (unsigned long long)sx.all_missing_layers,
+                (unsigned long long)sx.handshake_layers,
+                sx.handshake_wait_ms, sx.handshake_service_ms);
+        } else {
+            buf_puts(out, ",\"ssd_experts\":{\"enabled\":false}");
+        }
+    }
     buf_puts(out, ",\"recent\":[");
     for (int i = 0; i < recent_len; i++) {
         const server_req_record *r = &recent[i];

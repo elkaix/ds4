@@ -45,7 +45,7 @@ static int check_dispatch(void) {
                 if (warm && cache == half && remaining[i] < 1024) expected = 1;
 #endif
 #if !defined(DS4_ROCM_BUILD)
-                if (remaining[i] > 2048 && remaining[i] < 8192 && remaining[i] % 2048 >= 256)
+                if (remaining[i] > 2048 && remaining[i] <= g.carry_cap && remaining[i] % 2048 >= 32)
                     expected = remaining[i];
 #endif
                 if (ds41_prefill_count(&g, remaining[i]) != expected)
@@ -64,11 +64,21 @@ static int check_dispatch(void) {
     }
     g.pos = 0;
 #if !defined(DS4_ROCM_BUILD)
-    CHECK(ds41_prefill_count(&g, 2303) == 2048);
+    CHECK(ds41_prefill_count(&g, 2079) == 2048);
+    CHECK(ds41_prefill_count(&g, 2080) == 2080);
+    CHECK(ds41_prefill_count(&g, 2303) == 2303);
     CHECK(ds41_prefill_count(&g, 2304) == 2304);
     CHECK(ds41_prefill_count(&g, 3241) == 3241);
+    CHECK(ds41_prefill_count(&g, 6343) == 6343);
+    CHECK(ds41_prefill_count(&g, 8193) == 8192);
+    CHECK(ds41_prefill_count(&g, 8273) == 8273);
+    CHECK(ds41_prefill_count(&g, 8788) == 8788);
+    CHECK(ds41_prefill_count(&g, 31870) == 31870);
     CHECK(setenv(MEDIUM_SWEEP_OFF, "1", 1) == 0);
     CHECK(ds41_prefill_count(&g, 3241) == 2048);
+    CHECK(ds41_prefill_count(&g, 6343) == 6144);
+    CHECK(ds41_prefill_count(&g, 8273) == 8192);
+    CHECK(ds41_prefill_count(&g, 8788) == 8192);
     CHECK(unsetenv(MEDIUM_SWEEP_OFF) == 0);
     g.prefill_cap = 1024;
     CHECK(ds41_prefill_count(&g, 3241) == 1024);
@@ -79,11 +89,16 @@ static int check_dispatch(void) {
     for (size_t i = 0; i < sizeof(remaining) / sizeof(*remaining); i++) {
         uint32_t expected = cold[i], small = 0;
 #ifdef __APPLE__
+        const uint32_t tp_min = 32u;
         if (remaining[i] >= 32 && remaining[i] < 256) expected = remaining[i];
 #else
+        const uint32_t tp_min = 256u;
         if (remaining[i] >= 2 && remaining[i] < 256)
             small = remaining[i] < 8 ? remaining[i] : 8;
 #endif
+        if (remaining[i] >= 3072 && remaining[i] < 8192 &&
+            (remaining[i] % 2048 == 0 || remaining[i] % 2048 >= tp_min))
+            expected = remaining[i];
         CHECK(ds41_prefill_count(&g, remaining[i]) == expected);
         CHECK(ds41_short_prefill_count(&g, &weights, remaining[i]) == small);
     }
@@ -102,9 +117,13 @@ static int check_dispatch(void) {
     g.tp_world = 1;
     CHECK(ds41_prefill_count(&g, 7) == 1);
     CHECK(ds41_prefill_count(&g, 8) == 8);
-    for (size_t i = 0; i < sizeof(remaining) / sizeof(*remaining); i++)
-        CHECK(ds41_prefill_count(&g, remaining[i]) ==
-            (remaining[i] >= 8 && remaining[i] < 256 ? remaining[i] : cold[i]));
+    for (size_t i = 0; i < sizeof(remaining) / sizeof(*remaining); i++) {
+        uint32_t expected = remaining[i] >= 8 && remaining[i] < 256 ? remaining[i] : cold[i];
+        if (remaining[i] >= 3072 && remaining[i] < 8192 &&
+            (remaining[i] % 2048 == 0 || remaining[i] % 2048 >= 8))
+            expected = remaining[i];
+        CHECK(ds41_prefill_count(&g, remaining[i]) == expected);
+    }
     ds4_imatrix_collector imatrix = {0};
     g.imatrix = &imatrix;
     CHECK(ds41_prefill_count(&g, 65536) == 1);

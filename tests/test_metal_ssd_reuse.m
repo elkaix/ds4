@@ -251,6 +251,16 @@ static void guarded_fallbacks(void) {
     CHECK(((DS4ReuseTestBuffer *)gate).identifier == 3);
     CHECK(g_stream_expert_cache_evictions == 0 && g_stream_expert_cache_entry_count == 31);
     CHECK(g_stream_expert_cache_buffer_reuses == 3);
+
+    /* Verify live /stats telemetry reports current cache counters accurately. */
+    ds4_gpu_stream_expert_stats stats;
+    CHECK(ds4_gpu_stream_expert_cache_stats(&stats) == 1);
+    CHECK(stats.enabled == 1u && stats.budget == 32u && stats.entries == 31u);
+    CHECK(stats.hits == 37u && stats.misses == 41u);
+    CHECK(stats.evictions == 0u && stats.buffer_reuses == 3u);
+    g_ssd_streaming_mode = 0;
+    CHECK(ds4_gpu_stream_expert_cache_stats(&stats) == 0 && stats.enabled == 0u);
+    g_ssd_streaming_mode = 1;
 }
 
 int main(void) {

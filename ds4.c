@@ -21567,7 +21567,8 @@ static bool metal_graph_stream_prefill_layer_pagein_start(
         metal_graph_stream_prefill_layer_pagein_threads();
     ds4_model_map_span_vec spans = {0};
     if (model->non_routed_weights_locked && pread_only && !decode_only &&
-        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
+        (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA ||
+         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41)) {
         /* The engine has already wired the static tensors of every layer.
          * Only the routed matrices can incur a page fault during this sweep. */
         const ds4_layer_weights *l = &weights->layer[il];
@@ -42838,9 +42839,19 @@ static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
             g->route_logits)) return false;
 #if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
 #ifdef __APPLE__
-    /* The true route is ready. Start demand reads before encoding the
-     * always-used shared expert so that its work overlaps the misses. */
-    const bool read_early = g->forecast_enabled && g->scalar_decode && DS4_N_EXPERT_USED == 6 &&
+    /* The true route is ready. With the V4.1 shared-event handshake, signal
+     * arrival before encoding the shared expert so miss reads overlap shared
+     * expert execution without a synchronous GPU drain. Otherwise fall back to
+     * early demand reads when forecast lookahead is active. */
+    const bool v41_handshake = g->streaming && g->scalar_decode && g->tp_world == 1 &&
+        !g->quality && !g->imatrix && DS4_N_EXPERT_USED == 6 &&
+        l->ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS &&
+        l->ffn_down_exps->type == DS4_TENSOR_Q2_K &&
+        ds4_gpu_dsv41_stream_handshake_enabled();
+    if (v41_handshake)
+        (void)ds4_gpu_dsv41_stream_handshake_signal(g->selected, DS4_N_EXPERT_USED);
+    const bool read_early = !v41_handshake && g->forecast_enabled && g->scalar_decode &&
+        DS4_N_EXPERT_USED == 6 &&
         l->ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS && l->ffn_down_exps->type == DS4_TENSOR_Q2_K &&
         !getenv("DS4_METAL_DISABLE_IQ2_SELECTED_EXPERT_VIEWS");
 #else
@@ -44248,25 +44259,32 @@ static uint32_t ds41_prefill_count(const ds41_gpu_graph *g, uint32_t remaining) 
 #endif
     if (remaining < minimum) return 1;
 #if !defined(DS4_ROCM_BUILD)
-    /* Keep a medium SSD append in one layer sweep without changing its
-     * 2048-row arithmetic partitions. Tiny tails retain the exact row path. */
+#ifdef __APPLE__
+    const bool medium_sweep_off = getenv("DS4_METAL_DISABLE_V41_MEDIUM_SWEEP") != NULL;
+#else
+    const bool medium_sweep_off = getenv("DS4_CUDA_DISABLE_SSD_MEDIUM_SWEEP") != NULL;
+#endif
+    /* Keep any streaming append up to carry_cap in one SSD layer sweep instead
+     * of paying a second 142 GiB sweep or hundreds of scalar decode steps on a
+     * trailing partial tile. Tiny (<32) tails stay on scalar decode to warm
+     * the decode expert cache. */
     if (g->streaming && g->tp_world == 1 && g->prefill_cap >= 2048u &&
         g->carry_cap >= remaining &&
-        remaining > 2048u && remaining < 8192u && remaining % 2048u >= 256u &&
-#ifdef __APPLE__
-        !getenv("DS4_METAL_DISABLE_V41_MEDIUM_SWEEP") &&
-#else
-        !getenv("DS4_CUDA_DISABLE_SSD_MEDIUM_SWEEP") &&
-#endif
+        remaining > 2048u && remaining % 2048u >= 32u &&
+        !medium_sweep_off &&
         !getenv("DS4_METAL_DISABLE_V41_WIDE_PREFILL")) return remaining;
+#else
+    const bool medium_sweep_off = false;
 #endif
-    if (g->carry_cap && remaining >= (ds41_short_sweep_off() ? 4096u : 3072u) &&
+    if (g->carry_cap && g->prefill_cap >= 2048u &&
+        remaining >= (ds41_short_sweep_off() ? 4096u : 3072u) &&
         !getenv("DS4_METAL_DISABLE_V41_WIDE_PREFILL")) {
         const uint32_t count = remaining < g->carry_cap ? remaining : g->carry_cap;
         /* a short sweep keeps its final partial tile instead of a second decoder
          * pass, unless the tile is too short for anything but token-major rows */
         const uint32_t tail = count % 2048u;
-        return remaining < 8192u && !ds41_short_sweep_off() && (!tail || tail >= minimum) ?
+        return remaining < 8192u && !ds41_short_sweep_off() &&
+            !(g->streaming && medium_sweep_off) && (!tail || tail >= minimum) ?
             count : count - tail;
     }
     const uint32_t tail_cap = g->prefill_cap < 2048u ? g->prefill_cap : 2048u;

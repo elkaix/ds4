@@ -14,6 +14,7 @@ enum { STEPS = 48 };
 static int D = 256, H = 512, E = 256, N = 8;
 static uint32_t quant_type = 16;
 typedef struct { uint16_t d; uint8_t qs[64]; } iq2_block;
+typedef struct { uint8_t scales[16], qs[64]; uint16_t d, dmin; } q2_block;
 typedef struct { uint16_t d, dmin; uint8_t scales[12], qs[128]; } q4_block;
 typedef struct { uint8_t e, qs[16]; } mxfp4_block;
 static uint64_t block_bytes = sizeof(iq2_block);
@@ -88,6 +89,121 @@ static int check_mapping_lifetime(void) {
     munmap(target, bytes);
     munmap(aux, page);
     fprintf(stderr, "Metal SSD bounded target views and auxiliary mapping: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+/* Verify V4.1 IQ2_XXS/Q2_K 6-expert streaming handshake (both direct and
+ * pre-signaled) matches resident and ordinary streaming bit-for-bit, and
+ * populates live /stats telemetry counters. */
+static int check_v41_iq2_q2k_handshake(void) {
+    const int d = 256, h = 512, e_total = 64, n_used = 6, steps = 24;
+    const uint64_t gate_row = (uint64_t)(d / 256) * sizeof(iq2_block);
+    const uint64_t down_row = (uint64_t)(h / 256) * sizeof(q2_block);
+    const uint64_t gate_expert = (uint64_t)h * gate_row;
+    const uint64_t down_expert = (uint64_t)d * down_row;
+    const uint64_t gate_tensor = (uint64_t)e_total * gate_expert;
+    const uint64_t down_tensor = (uint64_t)e_total * down_expert;
+    const size_t bytes = (size_t)(2 * gate_tensor + down_tensor);
+    FILE *file = tmpfile();
+    if (!file || ftruncate(fileno(file), (off_t)bytes)) {
+        if (file) fclose(file);
+        return 0;
+    }
+    uint8_t *model = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fileno(file), 0);
+    if (model == MAP_FAILED) { fclose(file); return 0; }
+    for (size_t i = 0; i < (2 * gate_tensor) / sizeof(iq2_block); i++) {
+        iq2_block *b = (iq2_block *)model + i;
+        b->d = 0x1400;
+        for (size_t j = 0; j < sizeof(b->qs); j++) b->qs[j] = (uint8_t)random_u32();
+    }
+    q2_block *down_blocks = (q2_block *)(model + 2 * gate_tensor);
+    for (size_t i = 0; i < down_tensor / sizeof(q2_block); i++) {
+        q2_block *b = down_blocks + i;
+        b->d = 0x1000;
+        b->dmin = 0x0c00;
+        for (size_t j = 0; j < sizeof(b->scales); j++) b->scales[j] = (uint8_t)random_u32();
+        for (size_t j = 0; j < sizeof(b->qs); j++) b->qs[j] = (uint8_t)random_u32();
+    }
+    int ok = msync(model, bytes, MS_SYNC) == 0 && ds4_gpu_init();
+    ds4_gpu_set_quality(false);
+    ds4_gpu_set_glm_model(false);
+    ds4_gpu_set_ssd_streaming(true);
+    ds4_gpu_set_streaming_expert_cache_budget(16);
+    ds4_gpu_set_streaming_expert_cache_expert_bytes(gate_expert * 2 + down_expert);
+    ok = ok && ds4_gpu_set_model_map(model, bytes) && ds4_gpu_set_model_fd(fileno(file));
+    float x[256], weights[6], ref[256], ordinary[256], direct[256], presig[256];
+    int32_t ids[6];
+    for (int i = 0; i < d; i++) x[i] = ((int)(random_u32() % 101) - 50) / 256.0f;
+    for (int i = 0; i < n_used; i++) weights[i] = (i + 1) / 21.0f;
+    ds4_gpu_tensor *xt = ds4_gpu_tensor_alloc(sizeof(x));
+    ds4_gpu_tensor *it = ds4_gpu_tensor_alloc(sizeof(ids));
+    ds4_gpu_tensor *wt = ds4_gpu_tensor_alloc(sizeof(weights));
+    ds4_gpu_tensor *gate = ds4_gpu_tensor_alloc((uint64_t)n_used * h * sizeof(float));
+    ds4_gpu_tensor *up = ds4_gpu_tensor_alloc((uint64_t)n_used * h * sizeof(float));
+    ds4_gpu_tensor *mid = ds4_gpu_tensor_alloc((uint64_t)n_used * h * sizeof(float));
+    ds4_gpu_tensor *down = ds4_gpu_tensor_alloc((uint64_t)n_used * d * sizeof(float));
+    ds4_gpu_tensor *out = ds4_gpu_tensor_alloc(sizeof(ref));
+    ok = ok && xt && it && wt && gate && up && mid && down && out &&
+         ds4_gpu_tensor_write(xt, 0, x, sizeof(x)) &&
+         ds4_gpu_tensor_write(wt, 0, weights, sizeof(weights));
+    for (int step = 0; step < steps && ok; step++) {
+        if (step % 4 != 3) {
+            for (int i = 0; i < n_used; i++) {
+                ids[i] = i < 3 ? i : 3 + (step * 3 + i) % (e_total - 3);
+            }
+        }
+        ok = ds4_gpu_tensor_write(it, 0, ids, sizeof(ids));
+        /* Mode 0: resident, 1: ordinary streaming, 2: handshake direct, 3: handshake pre-signaled */
+        float *dsts[4] = { ref, ordinary, direct, presig };
+        for (int mode = 0; mode < 4 && ok; mode++) {
+            const int force_res = (mode == 0);
+            if (mode == 1) ok = setenv("DS4_V41_STREAM_HANDSHAKE", "0", 1) == 0;
+            else if (mode >= 2) ok = unsetenv("DS4_V41_STREAM_HANDSHAKE") == 0;
+            ok = ok && ds4_gpu_tensor_fill_f32(mid, NAN, (uint64_t)n_used * h) &&
+                 ds4_gpu_tensor_fill_f32(out, NAN, (uint64_t)d) &&
+                 ds4_gpu_begin_commands();
+            if (ok && mode == 3) {
+                ok = ds4_gpu_dsv41_stream_handshake_signal(it, (uint32_t)n_used) != 0;
+            }
+            ok = ok && ds4_gpu_routed_moe_one_tensor(
+                    out, gate, up, mid, down, model, bytes,
+                    0, gate_tensor, 2 * gate_tensor,
+                    16, 10, gate_expert, gate_row, down_expert, down_row,
+                    (uint32_t)d, (uint32_t)h, (uint32_t)d,
+                    it, wt, (uint32_t)e_total, (uint32_t)n_used, 7.0f, xt, NULL, 5, force_res) &&
+                 ds4_gpu_end_commands() &&
+                 ds4_gpu_tensor_read(out, 0, dsts[mode], sizeof(ref));
+        }
+        for (int i = 0; i < d && ok; i++) {
+            if (!isfinite(direct[i]) || !isfinite(presig[i]) || !isfinite(ref[i]) ||
+                memcmp(&direct[i], &presig[i], sizeof(float)) != 0 ||
+                fabsf(direct[i] - ref[i]) > 2e-5f * (1.0f + fabsf(ref[i])) ||
+                fabsf(direct[i] - ordinary[i]) > 2e-5f * (1.0f + fabsf(ordinary[i]))) {
+                fprintf(stderr, "V4.1 handshake mismatch step=%d i=%d ref=%g ord=%g dir=%g pre=%g\n",
+                        step, i, ref[i], ordinary[i], direct[i], presig[i]);
+                ok = 0;
+            }
+        }
+    }
+    ds4_gpu_stream_expert_stats stats;
+    if (ok) {
+        ok = ds4_gpu_stream_expert_cache_stats(&stats) == 1 &&
+             stats.enabled == 1u && stats.handshake_layers == (uint64_t)(steps * 2) &&
+             stats.hits > 0 && stats.misses > 0;
+        if (!ok) {
+            fprintf(stderr, "V4.1 handshake stats mismatch: enabled=%u hs_layers=%llu hits=%llu misses=%llu\n",
+                    stats.enabled, (unsigned long long)stats.handshake_layers,
+                    (unsigned long long)stats.hits, (unsigned long long)stats.misses);
+        }
+    }
+    unsetenv("DS4_V41_STREAM_HANDSHAKE");
+    ds4_gpu_tensor_free(xt); ds4_gpu_tensor_free(it); ds4_gpu_tensor_free(wt);
+    ds4_gpu_tensor_free(gate); ds4_gpu_tensor_free(up); ds4_gpu_tensor_free(mid);
+    ds4_gpu_tensor_free(down); ds4_gpu_tensor_free(out);
+    ds4_gpu_cleanup();
+    munmap(model, bytes);
+    fclose(file);
+    fprintf(stderr, "Metal SSD V4.1 IQ2_XXS/Q2_K 6-expert handshake + /stats: %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -336,6 +452,7 @@ int main(int argc, char **argv) {
     if (ok && D == 256) ok = check_seed_release(model, bytes, expert);
     ds4_gpu_print_memory_report("SSD expert test");
     if (ok) ok = check_mapping_lifetime();
+    if (ok && quant_type == 16 && D == 256) ok = check_v41_iq2_q2k_handshake();
     ds4_gpu_cleanup();
     munmap(model, bytes);
     fclose(file);
