@@ -748,8 +748,11 @@ int ds4_kvstore_continued_store_target(const ds4_kvstore *kc, int live_tokens) {
     const int step = kv_cache_continued_step(kc);
     if (step <= 0) return 0;
     if (live_tokens < kc->opt.min_tokens) return 0;
-    if (live_tokens % step != 0) return 0;
-    if (live_tokens <= kc->continued_last_store_tokens) return 0;
+    /* Batched prefill and suppressed tool-call decode jump over frontiers, so
+     * store at the live length once a new step frontier has been crossed.
+     * Only the live length can be staged; it continues exactly like the live
+     * session would. */
+    if (live_tokens / step <= kc->continued_last_store_tokens / step) return 0;
     return live_tokens;
 }
 

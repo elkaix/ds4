@@ -11613,6 +11613,9 @@ static void kv_cache_discard_failed_disk_entry(server *s, server_slot *slot,
 static void kv_cache_maybe_store_continued(server *s, server_slot *slot) {
     if (!s || !slot) return;
     kv_disk_cache *kc = &s->kv;
+    /* V4.1 prefill keeps the checkpoint invalid until its output head runs;
+     * staging would fail. The post-sync call stores the completed prefix. */
+    if (!ds4_session_checkpoint_valid(slot->session)) return;
     const ds4_tokens *tokens = ds4_session_tokens(slot->session);
     if (!tokens) return;
     const int target = kv_cache_slot_continued_target(s, slot, tokens->len);
@@ -13634,6 +13637,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     const bool multimodal = j->req.image_count != 0;
     pthread_mutex_lock(&s->inference_mu);
     const int old_pos = ds4_session_pos(slot->session);
+    /* An interrupted V4.1 prefill keeps its tokens but not a usable state. */
+    const bool live_checkpoint_valid = ds4_session_checkpoint_valid(slot->session);
     const int common = ds4_session_common_prefix(slot->session, &j->req.prompt);
     const bool live_vision_match =
         ds4_session_vision_prefix_matches(slot->session,
@@ -13822,7 +13827,9 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                    "ds4-server: live kv cache miss%s live=%d prompt=%d common=%d vision=%s reason=%s",
                    responses_protocol ? " RESPPROTO" : "",
                    old_pos, j->req.prompt.len, common,
+                   !live_checkpoint_valid ? "unknown" :
                    live_vision_match ? "match" : "mismatch",
+                   !live_checkpoint_valid ? "incomplete-checkpoint" :
                    trace_cache_miss_reason(&cache_diag));
     }
     if (multimodal && cached > 0) {
@@ -13832,7 +13839,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     }
     if (cached == 0) slot->continued_last_store_tokens = 0;
     if (!multimodal && s->kv.enabled && cached == 0 &&
-        old_pos >= s->kv.opt.min_tokens) {
+        live_checkpoint_valid && old_pos >= s->kv.opt.min_tokens) {
         /* Loading a disk snapshot replaces the live Metal session.  Persist the
          * current checkpoint first, otherwise a cache hit for an older prefix
          * would silently discard the newer conversation state. */
@@ -22357,6 +22364,17 @@ static void test_kv_cache_continued_uses_aligned_frontiers(void) {
     kc.continued_last_store_tokens = 10240;
     TEST_ASSERT(kv_cache_continued_store_target(&kc, 18432) == 0);
     TEST_ASSERT(kv_cache_continued_store_target(&kc, 20480) == 20480);
+
+    /* V4.1 prefill reports 32768-token chunks, which never land on a 10240
+     * multiple before 163840; crossing a frontier must still store. */
+    kc.continued_last_store_tokens = 0;
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 32768) == 32768);
+    kc.continued_last_store_tokens = 32768;
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 40959) == 0);
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 65536) == 65536);
+    kc.continued_last_store_tokens = 162942;
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 163071) == 0);
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 172775) == 172775);
 
     kc.opt.boundary_align_tokens = 0;
     kc.continued_last_store_tokens = 20480;
