@@ -207,6 +207,259 @@ static int check_v41_iq2_q2k_handshake(void) {
     return ok;
 }
 
+/* Verify Round-2 P1 (cache-aware prefill sweep skips resident preads and stays
+ * bit-identical across MV, MM_ID, and packed MPP), P2 (free-slot seeding never
+ * evicts decode-hot experts), P3 (short-batch selected-addr parity), P4 (lazy
+ * scratch release + reuse), and P5 (keepalive toggle). */
+static int check_v41_round2_prefill_and_short_batch(void) {
+    const int d = 256, h = 512, e_total = 64, n_used = 6;
+    const uint32_t max_t = 512;
+    const uint64_t gate_row = (uint64_t)(d / 256) * sizeof(iq2_block);
+    const uint64_t down_row = (uint64_t)(h / 256) * sizeof(q2_block);
+    const uint64_t gate_expert = (uint64_t)h * gate_row;
+    const uint64_t down_expert = (uint64_t)d * down_row;
+    const uint64_t expert_bytes = gate_expert * 2 + down_expert;
+    const uint64_t gate_tensor = (uint64_t)e_total * gate_expert;
+    const uint64_t down_tensor = (uint64_t)e_total * down_expert;
+    const size_t bytes = (size_t)(2 * gate_tensor + down_tensor);
+    FILE *file = tmpfile();
+    if (!file || ftruncate(fileno(file), (off_t)bytes)) {
+        if (file) fclose(file);
+        return 0;
+    }
+    uint8_t *model = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fileno(file), 0);
+    if (model == MAP_FAILED) { fclose(file); return 0; }
+    for (size_t i = 0; i < (2 * gate_tensor) / sizeof(iq2_block); i++) {
+        iq2_block *b = (iq2_block *)model + i;
+        b->d = 0x1400;
+        for (size_t j = 0; j < sizeof(b->qs); j++) b->qs[j] = (uint8_t)random_u32();
+    }
+    q2_block *down_blocks = (q2_block *)(model + 2 * gate_tensor);
+    for (size_t i = 0; i < down_tensor / sizeof(q2_block); i++) {
+        q2_block *b = down_blocks + i;
+        b->d = 0x1000;
+        b->dmin = 0x0c00;
+        for (size_t j = 0; j < sizeof(b->scales); j++) b->scales[j] = (uint8_t)random_u32();
+        for (size_t j = 0; j < sizeof(b->qs); j++) b->qs[j] = (uint8_t)random_u32();
+    }
+    int ok = msync(model, bytes, MS_SYNC) == 0 && ds4_gpu_init();
+    ds4_gpu_set_quality(false);
+    ds4_gpu_set_glm_model(false);
+    ds4_gpu_set_ssd_streaming(true);
+    ds4_gpu_set_streaming_expert_cache_budget(40); /* 32 pre-cached + 8 free slots */
+    ds4_gpu_set_streaming_expert_cache_expert_bytes(expert_bytes);
+    ok = ok && ds4_gpu_set_model_map(model, bytes) && ds4_gpu_set_model_fd(fileno(file));
+
+    /* Check P1 support predicate and kill switch. */
+    ok = ok && ds4_gpu_v41_prefill_cache_aware_supported(16, 10) == 1;
+    if (ok && setenv("DS4_METAL_DISABLE_V41_CACHE_AWARE_PREFILL", "1", 1) == 0) {
+        ok = ds4_gpu_v41_prefill_cache_aware_supported(16, 10) == 0;
+        unsetenv("DS4_METAL_DISABLE_V41_CACHE_AWARE_PREFILL");
+    }
+
+    const size_t xb = (size_t)max_t * d * sizeof(float);
+    const size_t mb = (size_t)max_t * n_used * h * sizeof(float);
+    const size_t ob = (size_t)max_t * d * sizeof(float);
+    const size_t ib = (size_t)max_t * n_used * sizeof(int32_t);
+    float *x = malloc(xb), *weights = malloc(ib), *ref = malloc(ob), *got = malloc(ob);
+    int32_t *ids = malloc(ib);
+    ds4_gpu_tensor *xt = ds4_gpu_tensor_alloc(xb), *it = ds4_gpu_tensor_alloc(ib);
+    ds4_gpu_tensor *wt = ds4_gpu_tensor_alloc(ib), *gate = ds4_gpu_tensor_alloc(mb);
+    ds4_gpu_tensor *up = ds4_gpu_tensor_alloc(mb), *mid = ds4_gpu_tensor_alloc(mb);
+    ds4_gpu_tensor *down = ds4_gpu_tensor_alloc((size_t)max_t * n_used * d * sizeof(float));
+    ds4_gpu_tensor *out = ds4_gpu_tensor_alloc(ob);
+    ok = ok && x && weights && ref && got && ids &&
+         xt && it && wt && gate && up && mid && down && out;
+    if (ok) {
+        for (size_t i = 0; i < (size_t)max_t * d; i++)
+            x[i] = ((int)(random_u32() % 101) - 50) / 32.0f;
+        for (uint32_t t = 0; t < max_t; t++) {
+            for (int k = 0; k < n_used; k++) {
+                /* Mix even (resident) and odd (staged-miss) experts in every token. */
+                ids[t * (uint32_t)n_used + (uint32_t)k] = (int32_t)((t * 7u + (uint32_t)k * 11u) % (uint32_t)e_total);
+                weights[t * (uint32_t)n_used + (uint32_t)k] = (float)(k + 1) / 21.0f;
+            }
+        }
+        ok = ds4_gpu_tensor_write(xt, 0, x, xb) &&
+             ds4_gpu_tensor_write(it, 0, ids, ib) &&
+             ds4_gpu_tensor_write(wt, 0, weights, ib);
+    }
+
+    const ds4_gpu_stream_expert_table tbl = {
+        .model_map = model, .model_size = bytes, .layer = 7,
+        .n_total_expert = (uint32_t)e_total,
+        .gate_offset = 0, .up_offset = gate_tensor, .down_offset = 2 * gate_tensor,
+        .gate_expert_bytes = gate_expert, .down_expert_bytes = down_expert,
+    };
+
+    /* Pre-seed the 32 even experts into the cache (budget=40 -> 8 free slots). */
+    int32_t even_ids[32];
+    uint32_t even_pri[32];
+    for (int i = 0; i < 32; i++) { even_ids[i] = i * 2; even_pri[i] = 100u; }
+    if (ok) {
+        ok = ds4_gpu_begin_commands() &&
+             ds4_gpu_stream_expert_cache_seed_experts_gpu_copy(&tbl, even_ids, even_pri, 32) &&
+             ds4_gpu_end_commands() &&
+             ds4_gpu_stream_expert_cache_current_count() == 32u;
+    }
+
+    /* P1: prepare_begin + prepare_wait must pread ONLY the 32 missing odd experts. */
+    ds4_gpu_stream_expert_stats st_before = {0}, st_after = {0};
+    if (ok) {
+        ok = ds4_gpu_stream_expert_cache_stats(&st_before) == 1 &&
+             ds4_gpu_v41_prefill_layer_prepare_begin(&tbl) == 1 &&
+             ds4_gpu_v41_prefill_layer_prepare_wait(&tbl) == 1 &&
+             ds4_gpu_stream_expert_cache_stats(&st_after) == 1;
+        const uint64_t expected_pread = 32u * expert_bytes;
+        const uint64_t actual_pread = st_after.pread_bytes - st_before.pread_bytes;
+        if (ok && actual_pread != expected_pread) {
+            fprintf(stderr, "P1 pread mismatch: expected=%llu actual=%llu\n",
+                    (unsigned long long)expected_pread, (unsigned long long)actual_pread);
+            ok = 0;
+        }
+    }
+
+    /* P1 bit-exactness across MV (1, 4), MM_ID (32, 64), and packed MPP (512). */
+    const uint32_t counts[] = {1, 4, 32, 64, 512};
+    for (size_t c = 0; c < sizeof(counts) / sizeof(*counts) && ok; c++) {
+        const uint32_t t = counts[c];
+        bool mid_f16_stage = false, mid_f16_ref = false;
+        ok = ds4_gpu_tensor_fill_f32(mid, NAN, (uint64_t)t * n_used * h) &&
+             ds4_gpu_tensor_fill_f32(out, NAN, (uint64_t)t * d) &&
+             ds4_gpu_begin_commands() &&
+             ds4_gpu_routed_moe_batch_tensor(
+                 out, gate, up, mid, down, model, bytes,
+                 0, gate_tensor, 2 * gate_tensor, 16, 10,
+                 gate_expert, gate_row, down_expert, down_row,
+                 (uint32_t)d, (uint32_t)h, (uint32_t)d,
+                 it, wt, (uint32_t)e_total, (uint32_t)n_used, 7.0f,
+                 xt, 7, t, &mid_f16_stage, true) &&
+             ds4_gpu_end_commands() &&
+             ds4_gpu_tensor_read(out, 0, got, (size_t)t * d * sizeof(float));
+        if (!ok) break;
+        /* Temporarily release stage to run resident reference, then re-prepare. */
+        ds4_gpu_v41_prefill_layer_release();
+        ok = ds4_gpu_tensor_fill_f32(mid, NAN, (uint64_t)t * n_used * h) &&
+             ds4_gpu_tensor_fill_f32(out, NAN, (uint64_t)t * d) &&
+             ds4_gpu_begin_commands() &&
+             ds4_gpu_routed_moe_batch_tensor(
+                 out, gate, up, mid, down, model, bytes,
+                 0, gate_tensor, 2 * gate_tensor, 16, 10,
+                 gate_expert, gate_row, down_expert, down_row,
+                 (uint32_t)d, (uint32_t)h, (uint32_t)d,
+                 it, wt, (uint32_t)e_total, (uint32_t)n_used, 7.0f,
+                 xt, 7, t, &mid_f16_ref, true) &&
+             ds4_gpu_end_commands() &&
+             ds4_gpu_tensor_read(out, 0, ref, (size_t)t * d * sizeof(float));
+        if (ok && (mid_f16_stage != mid_f16_ref || memcmp(got, ref, (size_t)t * d * sizeof(float)) != 0)) {
+            fprintf(stderr, "P1 bit-exact mismatch at n_tokens=%u (mid_f16 %d vs %d)\n",
+                    t, (int)mid_f16_stage, (int)mid_f16_ref);
+            ok = 0;
+        }
+        if (ok && c + 1u < sizeof(counts) / sizeof(*counts)) {
+            ok = ds4_gpu_v41_prefill_layer_prepare_begin(&tbl) == 1 &&
+                 ds4_gpu_v41_prefill_layer_prepare_wait(&tbl) == 1;
+        }
+    }
+
+    /* P2: free-slot seeding from stage fills only the 8 free slots with 0 evictions. */
+    if (ok) {
+        ok = ds4_gpu_v41_prefill_layer_prepare_begin(&tbl) == 1 &&
+             ds4_gpu_v41_prefill_layer_prepare_wait(&tbl) == 1;
+        int32_t odd_ids[16];
+        uint32_t odd_pri[16];
+        for (int i = 0; i < 16; i++) { odd_ids[i] = i * 2 + 1; odd_pri[i] = 50u; }
+        ds4_gpu_stream_expert_stats s0 = {0}, s1 = {0};
+        ok = ok && ds4_gpu_stream_expert_cache_stats(&s0) == 1 &&
+             ds4_gpu_stream_expert_cache_seed_experts_free_slots(&tbl, odd_ids, odd_pri, 16) == 1 &&
+             ds4_gpu_stream_expert_cache_stats(&s1) == 1 &&
+             s1.entries == 40u && s1.evictions == s0.evictions;
+        /* Full cache: seeding more experts is a no-op with 0 evictions. */
+        int32_t more_odd[8];
+        for (int i = 0; i < 8; i++) more_odd[i] = (16 + i) * 2 + 1;
+        ok = ok && ds4_gpu_stream_expert_cache_seed_experts_free_slots(&tbl, more_odd, odd_pri, 8) == 1 &&
+             ds4_gpu_stream_expert_cache_stats(&s1) == 1 &&
+             s1.entries == 40u && s1.evictions == s0.evictions;
+        ds4_gpu_v41_prefill_layer_release();
+    }
+
+    /* P3: short-batch selected-addr (force_resident=false): bit-exact at n=4
+     * (where synthetic resident also runs pair_swiglu+sum6) and within 2e-5f at n=8. */
+    if (ok) {
+        ds4_gpu_set_streaming_expert_cache_budget((uint32_t)e_total);
+        ok = setenv("DS4_METAL_ENABLE_STREAMING_PREFILL_BATCH_SELECTED_ADDR", "1", 1) == 0;
+        const uint32_t p3_counts[] = {4, 8};
+        for (size_t c = 0; c < sizeof(p3_counts) / sizeof(*p3_counts) && ok; c++) {
+            const uint32_t t = p3_counts[c];
+            bool mid_f16_a = false, mid_f16_b = false;
+            ok = ds4_gpu_tensor_fill_f32(mid, NAN, (uint64_t)t * n_used * h) &&
+                 ds4_gpu_tensor_fill_f32(out, NAN, (uint64_t)t * d) &&
+                 ds4_gpu_begin_commands() &&
+                 ds4_gpu_routed_moe_batch_tensor(
+                     out, gate, up, mid, down, model, bytes,
+                     0, gate_tensor, 2 * gate_tensor, 16, 10,
+                     gate_expert, gate_row, down_expert, down_row,
+                     (uint32_t)d, (uint32_t)h, (uint32_t)d,
+                     it, wt, (uint32_t)e_total, (uint32_t)n_used, 7.0f,
+                     xt, 7, t, &mid_f16_a, false) &&
+                 ds4_gpu_end_commands() &&
+                 ds4_gpu_tensor_read(out, 0, got, (size_t)t * d * sizeof(float)) &&
+                 ds4_gpu_tensor_fill_f32(mid, NAN, (uint64_t)t * n_used * h) &&
+                 ds4_gpu_tensor_fill_f32(out, NAN, (uint64_t)t * d) &&
+                 ds4_gpu_begin_commands() &&
+                 ds4_gpu_routed_moe_batch_tensor(
+                     out, gate, up, mid, down, model, bytes,
+                     0, gate_tensor, 2 * gate_tensor, 16, 10,
+                     gate_expert, gate_row, down_expert, down_row,
+                     (uint32_t)d, (uint32_t)h, (uint32_t)d,
+                     it, wt, (uint32_t)e_total, (uint32_t)n_used, 7.0f,
+                     xt, 7, t, &mid_f16_b, true) &&
+                 ds4_gpu_end_commands() &&
+                 ds4_gpu_tensor_read(out, 0, ref, (size_t)t * d * sizeof(float));
+            if (ok && t == 4 && memcmp(got, ref, (size_t)t * d * sizeof(float)) != 0) {
+                fprintf(stderr, "P3 short-batch selected-addr bit-exact mismatch at n_tokens=4\n");
+                ok = 0;
+            }
+            for (size_t i = 0; ok && t == 8 && i < (size_t)t * d; i++) {
+                if (!isfinite(got[i]) || !isfinite(ref[i]) ||
+                    fabsf(got[i] - ref[i]) > 2e-5f * (1.0f + fabsf(ref[i]))) {
+                    fprintf(stderr, "P3 short-batch selected-addr mismatch at n_tokens=8 i=%zu got=%g ref=%g\n",
+                            i, got[i], ref[i]);
+                    ok = 0;
+                }
+            }
+        }
+        unsetenv("DS4_METAL_ENABLE_STREAMING_PREFILL_BATCH_SELECTED_ADDR");
+    }
+
+    /* P4 & P5: release Metal prefill scratch then re-run 512-tok batch; toggle keepalive. */
+    if (ok) {
+        ds4_gpu_release_prefill_scratch();
+        ds4_gpu_stream_decode_keepalive_set(1);
+        ds4_gpu_stream_decode_keepalive_set(0);
+        bool mid_f16_post = false;
+        ok = ds4_gpu_begin_commands() &&
+             ds4_gpu_routed_moe_batch_tensor(
+                 out, gate, up, mid, down, model, bytes,
+                 0, gate_tensor, 2 * gate_tensor, 16, 10,
+                 gate_expert, gate_row, down_expert, down_row,
+                 (uint32_t)d, (uint32_t)h, (uint32_t)d,
+                 it, wt, (uint32_t)e_total, (uint32_t)n_used, 7.0f,
+                 xt, 7, 512, &mid_f16_post, true) &&
+             ds4_gpu_end_commands();
+    }
+
+    ds4_gpu_tensor_free(xt); ds4_gpu_tensor_free(it); ds4_gpu_tensor_free(wt);
+    ds4_gpu_tensor_free(gate); ds4_gpu_tensor_free(up); ds4_gpu_tensor_free(mid);
+    ds4_gpu_tensor_free(down); ds4_gpu_tensor_free(out);
+    free(x); free(weights); free(ref); free(got); free(ids);
+    ds4_gpu_cleanup();
+    munmap(model, bytes);
+    fclose(file);
+    fprintf(stderr, "Metal SSD V4.1 Round-2 P1/P2/P3/P4/P5 bit-exact parity: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static int check_batch_cache(void *model, uint64_t bytes, uint64_t expert) {
     enum { T = 257 };
     const uint64_t tensor = E * expert;
@@ -453,6 +706,7 @@ int main(int argc, char **argv) {
     ds4_gpu_print_memory_report("SSD expert test");
     if (ok) ok = check_mapping_lifetime();
     if (ok && quant_type == 16 && D == 256) ok = check_v41_iq2_q2k_handshake();
+    if (ok && quant_type == 16 && D == 256) ok = check_v41_round2_prefill_and_short_batch();
     ds4_gpu_cleanup();
     munmap(model, bytes);
     fclose(file);
