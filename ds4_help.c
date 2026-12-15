@@ -381,6 +381,7 @@ static void print_kv_cache(FILE *fp, const help_colors *c) {
     opt(fp, c, "--kv-cache-reject-different-quant", "Reject checkpoints written with different routed-expert quantization.");
     opt(fp, c, "--disable-exact-dsml-tool-replay", "Disable exact sampled DSML tool replay map.");
     opt(fp, c, "--tool-memory-max-ids N", "Exact tool-call IDs kept in RAM. Default: 100000");
+    opt(fp, c, "--max-queue-depth N", "Reject requests with 503 when N are already waiting. Default: 0 (unbounded)");
     fputc('\n', fp);
 }
 

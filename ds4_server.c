@@ -10120,6 +10120,7 @@ typedef struct {
  * piggybacks on decisions the request path already makes. */
 typedef struct {
     uint64_t requests;
+    uint64_t queue_rejected;
     uint64_t queue_dropped_disconnected;
     uint64_t prefill_cancelled;
     uint64_t cache_hits;
@@ -10354,6 +10355,8 @@ struct server {
     job *head;
     job *tail;
     bool stopping;
+    /* 0 = unbounded. Waiting jobs only; the running job is not counted. */
+    int max_queue_depth;
     int clients;
     /* LOCAL PATCH */
     double started_at;
@@ -15440,7 +15443,7 @@ static void format_stats_json(server *s, buf *out) {
         "\"swap_used_mb\":%.1f,"
         "\"tensor_route\":\"%s\","
         "\"requests\":%llu,"
-        "\"queue_rejected\":0,"
+        "\"queue_rejected\":%llu,"
         "\"queue_dropped_disconnected\":%llu,"
         "\"prefill_cancelled\":%llu,"
         "\"prompt_tokens\":%llu,"
@@ -15462,6 +15465,7 @@ static void format_stats_json(server *s, buf *out) {
         swap_mb,
         stats_gpu_tensor_route(),
         (unsigned long long)st.requests,
+        (unsigned long long)st.queue_rejected,
         (unsigned long long)st.queue_dropped_disconnected,
         (unsigned long long)st.prefill_cancelled,
         (unsigned long long)st.prompt_tokens,
@@ -15568,11 +15572,22 @@ static bool send_stats(server *s, int fd) {
     return ok;
 }
 
-static bool enqueue(server *s, job *j) {
+typedef enum { ENQUEUE_OK, ENQUEUE_STOPPING, ENQUEUE_FULL } enqueue_result;
+
+static enqueue_result enqueue(server *s, job *j) {
     pthread_mutex_lock(&s->mu);
     if (s->stopping) {
         pthread_mutex_unlock(&s->mu);
-        return false;
+        return ENQUEUE_STOPPING;
+    }
+    if (s->max_queue_depth > 0) {
+        int depth = 0;
+        for (job *it = s->head; it; it = it->next) depth++;
+        if (depth >= s->max_queue_depth) {
+            s->stats.queue_rejected++;
+            pthread_mutex_unlock(&s->mu);
+            return ENQUEUE_FULL;
+        }
     }
     if (s->tail) s->tail->next = j; else s->head = j;
     s->tail = j;
@@ -15583,7 +15598,7 @@ static bool enqueue(server *s, job *j) {
         pthread_cond_signal(&s->cv);
     }
     pthread_mutex_unlock(&s->mu);
-    return true;
+    return ENQUEUE_OK;
 }
 
 static job *dequeue(server *s) {
@@ -16037,8 +16052,11 @@ static void *client_main(void *arg) {
     pthread_mutex_init(&j.mu, NULL);
     pthread_cond_init(&j.cv, NULL);
 
-    if (!enqueue(s, &j)) {
-        http_error(fd, s->enable_cors, 503, "server shutting down");
+    const enqueue_result queued = enqueue(s, &j);
+    if (queued != ENQUEUE_OK) {
+        http_error(fd, s->enable_cors, 503,
+                   queued == ENQUEUE_FULL ? "server queue is full; retry later" :
+                                            "server shutting down");
         pthread_cond_destroy(&j.cv);
         pthread_mutex_destroy(&j.mu);
         request_free(&j.req);
@@ -16117,6 +16135,7 @@ typedef struct {
     bool enable_cors;
     int batched_sessions;
     int mixed_prefill_quantum;
+    int max_queue_depth;
 } server_config;
 
 static int parse_int_arg(const char *s, const char *opt) {
@@ -16385,6 +16404,8 @@ static server_config parse_options(int argc, char **argv) {
             c.kv_cache_reject_different_quant = true;
         } else if (!strcmp(arg, "--disable-exact-dsml-tool-replay")) {
             c.disable_exact_dsml_tool_replay = true;
+        } else if (!strcmp(arg, "--max-queue-depth")) {
+            c.max_queue_depth = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--tool-memory-max-ids")) {
             c.tool_memory_max_ids = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--quality")) {
@@ -16651,6 +16672,7 @@ int main(int argc, char **argv) {
     s.disable_exact_dsml_tool_replay = cfg.disable_exact_dsml_tool_replay;
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
     s.enable_cors = cfg.enable_cors;
+    s.max_queue_depth = cfg.max_queue_depth;
     /* LOCAL PATCH */
     s.started_at = now_sec();
     s.model_path = cfg.engine.model_path;
@@ -22065,6 +22087,28 @@ static void test_waiting_job_cancels_on_client_close(void) {
     test_cancel_server_destroy(&s);
 }
 
+static void test_enqueue_rejects_when_queue_full(void) {
+    server s;
+    job a, b;
+    test_cancel_server_init(&s);
+    test_cancel_job_init(&a);
+    test_cancel_job_init(&b);
+    s.max_queue_depth = 1;
+    TEST_ASSERT(enqueue(&s, &a) == ENQUEUE_OK);
+    TEST_ASSERT(enqueue(&s, &b) == ENQUEUE_FULL);
+    TEST_ASSERT(s.stats.queue_rejected == 1);
+    TEST_ASSERT(s.head == &a && s.tail == &a);
+    s.max_queue_depth = 0;
+    TEST_ASSERT(enqueue(&s, &b) == ENQUEUE_OK);
+    TEST_ASSERT(s.tail == &b);
+    s.stopping = true;
+    TEST_ASSERT(enqueue(&s, &b) == ENQUEUE_STOPPING);
+    s.head = s.tail = NULL;
+    test_cancel_job_destroy(&b);
+    test_cancel_job_destroy(&a);
+    test_cancel_server_destroy(&s);
+}
+
 static void test_cancel_unlinks_queued_jobs(void) {
     server s;
     job head, middle, tail;
@@ -23741,6 +23785,7 @@ static void test_stats_json_recent_and_totals(void) {
     s.slot_count = 0;
     s.stats.requests = 2;
     s.stats.queue_dropped_disconnected = 4;
+    s.stats.queue_rejected = 6;
     snprintf(s.stats.last_kv_store_error, sizeof(s.stats.last_kv_store_error),
              "session has no valid checkpoint to stage");
     s.stats.prompt_tokens = 300;
@@ -23864,6 +23909,7 @@ static void test_stats_json_recent_and_totals(void) {
     /* Existing monitor keys must remain. */
     TEST_ASSERT(strstr(json, "\"requests\":2") != NULL);
     TEST_ASSERT(strstr(json, "\"queue_dropped_disconnected\":4") != NULL);
+    TEST_ASSERT(strstr(json, "\"queue_rejected\":6") != NULL);
     TEST_ASSERT(strstr(json, "\"last_kv_store_error\":\"session has no valid checkpoint to stage\"") != NULL);
     TEST_ASSERT(strstr(json, "\"rss_mb\"") != NULL);
     TEST_ASSERT(strstr(json, "\"last_prefill_tps\"") != NULL);
@@ -24027,6 +24073,7 @@ static void ds4_server_unit_tests_run(void) {
     test_cancelled_progress_callback_is_inert();
     test_waiting_job_cancels_on_client_close();
     test_cancel_unlinks_queued_jobs();
+    test_enqueue_rejects_when_queue_full();
     test_cancel_detaches_assigned_job();
     test_cancel_running_job_keeps_worker_ownership();
     test_cancel_withdraws_only_pending_decode();
