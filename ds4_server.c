@@ -14010,6 +14010,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                 kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
             free(disk_cache_path);
             if (job_cancelled(j)) {
+                /* V4.1 keeps a finished prefix on cancel; save it like a chunk. */
+                if (!multimodal) kv_cache_maybe_store_continued(s, slot);
                 request_live_state_clear(s, slot);
                 pthread_mutex_lock(&s->mu);
                 s->stats.prefill_cancelled++;
@@ -14051,6 +14053,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
         free(disk_cache_path);
         if (job_cancelled(j)) {
+            /* V4.1 keeps a finished prefix on cancel; save it like a chunk. */
+            if (!multimodal) kv_cache_maybe_store_continued(s, slot);
             request_live_state_clear(s, slot);
             pthread_mutex_lock(&s->mu);
             s->stats.prefill_cancelled++;

@@ -382,7 +382,10 @@ static int check_mixed(const char *model, const char *prompt_path,
                 .current = frontier, .target = tokens.len, .begin = now_sec()};
             ds4_session_set_progress(mixed, progress_note, &cancelled);
             ds4_session_set_cancel(mixed, cancel_after_display, &cancelled);
+            /* Cover the immediate stop; the default drains to a valid prefix. */
+            CHECK(setenv("DS4_V41_DISABLE_CANCEL_FLUSH", "1", 1) == 0);
             CHECK(ds4_session_sync(mixed, &tokens, err, sizeof(err)) == DS4_SESSION_SYNC_INTERRUPTED);
+            CHECK(unsetenv("DS4_V41_DISABLE_CANCEL_FLUSH") == 0);
             CHECK(cancelled.partial_checked && !mixed->checkpoint_valid);
             /* TP invalidates both ranks and resets to an empty valid graph;
              * the local path leaves its unfinished graph explicitly invalid. */

@@ -436,7 +436,8 @@ void ds4_session_set_display_progress(ds4_session *s, ds4_session_progress_fn fn
 /* Cooperative cancellation for ds4_session_sync(), which drains pending work
  * before returning DS4_SESSION_SYNC_INTERRUPTED. A complete prefix may remain
  * usable, but a partial layer-major pass is invalidated and the next sync
- * rebuilds it. Do not assume an interrupted session can be saved or decoded. */
+ * rebuilds it. Save or decode an interrupted session only when
+ * ds4_session_checkpoint_valid() is true (V4.1 drains to a finished prefix). */
 void ds4_session_set_cancel(ds4_session *s, ds4_session_cancel_fn fn, void *ud);
 void ds4_session_report_progress(ds4_session *s, const char *event, int current, int total);
 /* Distributed coordinator sessions return 1 when the full layer route is

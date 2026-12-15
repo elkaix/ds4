@@ -80195,15 +80195,26 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             s->checkpoint_valid = false;
         }
         bool pending_logits = false, interrupted = false, decoder_pending = false;
+        /* A cancel keeps the finished prefix: no sweep stops mid-layer once the
+         * graph holds tokens, and a pending decoder gets one closing sweep.
+         * The drain costs at most two sweeps (DS4_V41_DISABLE_CANCEL_FLUSH=1
+         * restores the immediate stop that discards the whole graph). */
+        const bool cancel_flush = !getenv("DS4_V41_DISABLE_CANCEL_FLUSH");
+        bool finishing = false;
         ds41_encoder_residency encoder = {0};
         ds41_encoder_acquire(g, &e->model, &e->weights,
             (uint32_t)(prompt->len - s->checkpoint.len), &encoder, s->cancel, s->cancel_ud);
         for (int i = s->checkpoint.len; i < prompt->len;) {
-            if (ds4_session_cancelled(s)) {
-                interrupted = true;
-                break;
+            if (!finishing && ds4_session_cancelled(s)) {
+                if (!cancel_flush || !decoder_pending) {
+                    interrupted = true;
+                    break;
+                }
+                finishing = true;
             }
             const uint32_t remaining = (uint32_t)(prompt->len - i);
+            ds4_session_cancel_fn chunk_cancel =
+                cancel_flush && (finishing || g->pos > 0u) ? NULL : s->cancel;
             if (g->encoder_resident && remaining < 768u)
                 ds41_encoder_release(g, &e->model, &encoder);
             const uint32_t short_count = decoder_pending ? 0u :
@@ -80211,7 +80222,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             const uint32_t count = short_count ? short_count : g->encoder_resident ?
                 (remaining - 512u < g->prefill_cap ? remaining - 512u : g->prefill_cap) :
                 ds41_prefill_count(g, remaining);
-            const bool defer_decoder = !g->encoder_resident && count >= 16384u &&
+            const bool defer_decoder = !finishing && !g->encoder_resident && count >= 16384u &&
                 remaining - count >= 8192u &&
                 !getenv("DS4_METAL_DISABLE_V41_DECODER_SUFFIX") &&
                 !getenv("DS4_METAL_DISABLE_V41_DEFER_DECODER");
@@ -80223,10 +80234,10 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                 layer_major ?
                 (defer_decoder || decoder_pending ?
                  ds41_graph_prefill_sweep(g, &e->model, &e->weights, prompt->v + i, count,
-                    s->progress, s->progress_ud, prompt->len, s->cancel, s->cancel_ud,
+                    s->progress, s->progress_ud, prompt->len, chunk_cancel, s->cancel_ud,
                     defer_decoder, decoder_pending) :
                  ds41_graph_prefill(g, &e->model, &e->weights, prompt->v + i, count,
-                    s->progress, s->progress_ud, prompt->len, s->cancel, s->cancel_ud)) :
+                    s->progress, s->progress_ud, prompt->len, chunk_cancel, s->cancel_ud)) :
                 ds41_graph_step(g, &e->model, &e->weights, prompt->v[i], NULL);
             if (!ok) {
                 ds41_encoder_release(g, &e->model, &encoder);
@@ -80246,6 +80257,10 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             s->checkpoint_valid = false;
             if (s->progress)
                 s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
+            if (finishing) {
+                interrupted = true;
+                break;
+            }
         }
         ds41_encoder_release(g, &e->model, &encoder);
         if (decoder_pending) {
