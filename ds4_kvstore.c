@@ -594,7 +594,7 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
         ds4_kvstore_entry e = kc->entry[victim];
         if (unlink(e.path) == 0) {
             kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                    "%s: kv cache evicted reason=disk-cache-full tokens=%u hits=%u size=%.2f MiB file=%s",
+                    "%s: kv cache evicted reason=budget-full tokens=%u hits=%u size=%.2f MiB file=%s",
                     kv_log_name(kc),
                     e.tokens,
                     e.hits,
@@ -748,8 +748,11 @@ int ds4_kvstore_continued_store_target(const ds4_kvstore *kc, int live_tokens) {
     const int step = kv_cache_continued_step(kc);
     if (step <= 0) return 0;
     if (live_tokens < kc->opt.min_tokens) return 0;
-    if (live_tokens % step != 0) return 0;
-    if (live_tokens <= kc->continued_last_store_tokens) return 0;
+    /* Batched prefill and suppressed tool-call decode jump over frontiers, so
+     * store at the live length once a new step frontier has been crossed.
+     * Only the live length can be staged; it continues exactly like the live
+     * session would. */
+    if (live_tokens / step <= kc->continued_last_store_tokens / step) return 0;
     return live_tokens;
 }
 
@@ -1142,6 +1145,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         }
         unlink(tmp);
     } else {
+        kc->last_store_bytes = DS4_KVSTORE_FIXED_HEADER + 4ull + text_len + payload_bytes + trailer_bytes;
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                 "%s: kv cache stored tokens=%d trimmed=%d reason=%s key=%s size=%.2f MiB save=%.1f ms",
                 kv_log_name(kc),

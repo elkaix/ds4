@@ -1,11 +1,25 @@
 #include "ds4.h"
 #include "ds4_tool_text.h"
 #include "ds4_distributed.h"
+#include "ds4_gpu.h"
 #include "ds4_gpu_args.h"
 #include "ds4_help.h"
 #include "ds4_kvstore.h"
 #include "ds4_tp.h"
+/* LOCAL PATCH (not upstream / not antirez main): /health, /stats, and the
+ * embedded /dashboard page. Self-contained on this branch for easy rebase:
+ *   git fetch origin && git rebase origin/main
+ * Resolve only hunks marked "LOCAL PATCH". UI lives entirely under dashboard/
+ * and embeds via generated dashboard_html.h (gitignored). Do not mix in a
+ * second /stats client schema — types.ts matches format_stats_json(). */
+#include "dashboard_html.h"
 #include "rax.h"
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <libproc.h>
+#include <sys/sysctl.h>
+#endif
 
 /* OpenAI/Anthropic compatible local server.
  *
@@ -817,6 +831,8 @@ typedef struct {
     bool ignore_eos;
     int cache_read_tokens;
     int cache_write_tokens;
+    /* Generated tokens sampled inside the thinking block, </think> included. */
+    int reasoning_tokens;
     ds4_think_mode think_mode;
     bool has_tools;
     bool prompt_preserves_reasoning;
@@ -7158,9 +7174,11 @@ static void append_openai_usage_json(buf *b, const request *r,
      * cache hits. */
     buf_printf(b,
                "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
-               "\"prompt_tokens_details\":{\"cached_tokens\":%d,\"cache_write_tokens\":%d}}",
+               "\"prompt_tokens_details\":{\"cached_tokens\":%d,\"cache_write_tokens\":%d},"
+               "\"completion_tokens_details\":{\"reasoning_tokens\":%d}}",
                prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
-               cached_tokens, cache_write_tokens);
+               cached_tokens, cache_write_tokens,
+               clamp_usage_tokens(r ? r->reasoning_tokens : 0, completion_tokens));
 }
 
 static bool sse_usage_chunk(int fd, const request *r, const char *id,
@@ -7276,6 +7294,7 @@ typedef struct {
     bool guard_second_reasoning;
     bool sent_reasoning;
     bool sent_content;
+    bool buffer_tools; /* --stream-tool-buffer: send tool calls whole at finish */
     openai_tool_stream tool;
 } openai_stream;
 
@@ -8203,7 +8222,8 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
 
         if (tool) {
             st->emit_pos = (size_t)(tool - raw);
-            if (openai_tool_stream_init(&st->tool, raw, raw_len, st->emit_pos)) {
+            if (!st->buffer_tools &&
+                openai_tool_stream_init(&st->tool, raw, raw_len, st->emit_pos)) {
                 st->mode = OPENAI_STREAM_TOOL;
             } else {
                 st->mode = OPENAI_STREAM_SUPPRESS;
@@ -8246,6 +8266,24 @@ static bool openai_sse_finish_live(int fd, server *s, const request *r, const ch
               sse_done(fd, r, id, prompt_tokens, completion_tokens);
     buf_free(&b);
     return ok;
+}
+
+/* A retry restarts the assistant output, which is legal only while the client
+ * has seen none of the failed tool block. */
+static bool openai_stream_retry_ok(bool openai_live_chat, const openai_stream *st) {
+    return openai_live_chat && st->buffer_tools && !st->tool.emitted_any;
+}
+
+/* The retried decode builds new text from position 0. Keep what the client
+ * was already sent; the model may open a fresh reasoning pass. */
+static void openai_stream_restart(const request *r, openai_stream *st) {
+    const bool sent_reasoning = st->sent_reasoning, sent_content = st->sent_content;
+    const bool buffer_tools = st->buffer_tools;
+    openai_stream_free(st);
+    openai_stream_start(r, st);
+    st->sent_reasoning = sent_reasoning;
+    st->sent_content = sent_content;
+    st->buffer_tools = buffer_tools;
 }
 
 static bool request_uses_openai_live_stream(const request *r) {
@@ -8735,10 +8773,11 @@ static void append_responses_usage_json(buf *b, const request *r,
     cache_write_tokens = clamp_usage_tokens(cache_write_tokens, input_tokens - cached_tokens);
     buf_printf(b,
         "{\"input_tokens\":%d,\"input_tokens_details\":{\"cached_tokens\":%d,\"cache_write_tokens\":%d},"
-        "\"output_tokens\":%d,\"output_tokens_details\":{\"reasoning_tokens\":0},"
+        "\"output_tokens\":%d,\"output_tokens_details\":{\"reasoning_tokens\":%d},"
         "\"total_tokens\":%d}",
         input_tokens, cached_tokens, cache_write_tokens,
-        output_tokens, input_tokens + output_tokens);
+        output_tokens, clamp_usage_tokens(r ? r->reasoning_tokens : 0, output_tokens),
+        input_tokens + output_tokens);
 }
 
 static bool responses_sse_completed(int fd, const request *r,
@@ -10096,6 +10135,75 @@ typedef struct {
     bool token_text_disk_key;
 } visible_live_state;
 
+/* LOCAL PATCH */
+/* Operational counters for GET /stats.  Guarded by server.mu; every field
+ * piggybacks on decisions the request path already makes. */
+typedef struct {
+    uint64_t requests;
+    uint64_t queue_rejected;
+    uint64_t queue_dropped_disconnected;
+    uint64_t prefill_cancelled;
+    uint64_t cache_hits;
+    uint64_t cache_cold;
+    uint64_t prompt_tokens;
+    uint64_t cached_tokens;
+    uint64_t generated_tokens;
+    double last_prefill_tps;
+    double last_decode_tps;
+    /* Raw counters (ns / tokens / bytes) so /stats consumers derive rates
+     * themselves. checkpoint_* are touched from the prefill progress callback
+     * without server.mu; they use atomic adds. */
+    uint64_t prefill_fresh_tokens;
+    uint64_t prefill_compute_ns;
+    uint64_t prompt_total_ns;
+    uint64_t decode_tokens;
+    uint64_t decode_ns;
+    uint64_t first_token_ns;
+    uint64_t checkpoint_saves;
+    uint64_t checkpoint_save_ns;
+    uint64_t checkpoint_save_bytes;
+    uint64_t checkpoint_restores;
+    uint64_t checkpoint_restore_ns;
+    /* Live-frontier recovery accounting: a request that missed the live
+     * cache (e.g. unfinished-thinking transcript divergence) and fell back
+     * to an older disk checkpoint. replayed_tokens counts prompt tokens
+     * that had to be re-prefilled although they were live moments before;
+     * replay_ns is that request's prefill phase. Hit-rate alone hides these
+     * events because the stale checkpoint still counts as a hit. */
+    uint64_t cache_recoveries;
+    uint64_t replayed_tokens;
+    uint64_t replay_ns;
+    /* Persistent KV store health. checkpoint_saves/ns/bytes above count
+     * successful real writes; these make failed writes visible instead of
+     * leaving them observable only via disk space and scattered logs. */
+    uint64_t kv_store_attempts;
+    uint64_t kv_store_failures;
+    char last_kv_store_error[160];
+} server_stats;
+
+/* One completed request, for the /stats "recent" ring. */
+#define SERVER_RECENT_MAX 64
+typedef struct {
+    uint64_t seq;
+    double at_s;
+    const char *kind;
+    int pos;
+    int prompt_tokens;
+    int cached_tokens;
+    uint64_t lookup_ns, restore_ns, cold_ns, prefill_ns, store_ns, prompt_ns;
+    uint64_t first_token_ns;
+    int decode_tokens;
+    uint64_t decode_ns;
+    uint64_t mtp_cycles, mtp_committed;
+    char source[32];
+    char finish[24];
+    /* Filled only when this request recovered from an older disk checkpoint
+     * after a live-cache miss; frontier_loss = live frontier discarded. */
+    int frontier_loss_tokens;
+    int replayed_tokens;
+    uint64_t replay_ns;
+} server_req_record;
+
 struct server_slot {
     server *srv;
     int id;
@@ -10113,6 +10221,8 @@ struct server_slot {
     char *live_text;
     size_t live_text_len;
     int live_text_pos;              /* checkpoint.len at render time; 0 = stale */
+    /* Checkpoint saves charged to the running request. */
+    uint64_t req_store_ns;
 
     job *assigned;
     job *running;
@@ -10124,7 +10234,8 @@ struct server_slot {
     bool decode_done;
     int decode_token;
     bool decode_speculative;
-    int decode_accepted[2];
+    int decode_limit;
+    int decode_accepted[DS4_SPEC_BLOCK_MAX];
     int decode_accepted_count;
     int decode_rc;
     char decode_err[160];
@@ -10249,7 +10360,9 @@ struct server {
     pthread_mutex_t model_mu;
     pthread_cond_t model_cv;
     bool model_busy;
-    bool qwen4_batch_mtp;
+    /* Batched slots verify drafts together (Qwen3.8 MTP on Metal, DeepSeek
+     * V4.1 DSpark and prompt lookup). */
+    bool batch_speculative;
     bool model_stopping;
     int decode_pending;
     int active_generations;
@@ -10262,7 +10375,19 @@ struct server {
     job *head;
     job *tail;
     bool stopping;
+    /* 0 = unbounded. Waiting jobs only; the running job is not counted. */
+    int max_queue_depth;
+    /* OpenAI chat streams send tool calls whole after they parse, so an
+     * invalid call can get the same model-visible retry as non-streaming. */
+    bool stream_tool_buffer;
     int clients;
+    /* LOCAL PATCH */
+    double started_at;
+    const char *model_path;
+    server_stats stats;
+    server_req_record recent[SERVER_RECENT_MAX]; /* guarded by mu */
+    int recent_len;
+    uint64_t recent_seq;
     FILE *trace;
     pthread_mutex_t trace_mu;
     uint64_t trace_seq;
@@ -11366,6 +11491,8 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
         return false;
     }
     pthread_mutex_lock(&s->kv_mu);
+    const double store_t0 = now_sec();
+    s->kv.last_store_bytes = 0;
     bool ok = ds4_kvstore_store_live_prefix_text(&s->kv, s->engine,
                                                   slot->session,
                                                   tokens, store_len, reason,
@@ -11373,8 +11500,31 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
                                                   cache_text_ext,
                                                   cache_text_key,
                                                   &hooks, err, sizeof(err));
+    const uint64_t store_bytes = s->kv.last_store_bytes;
+    const uint64_t store_ns = (uint64_t)((now_sec() - store_t0) * 1e9);
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
+    /* Charge the save to the request and the server totals.  Runs from the
+     * prefill progress callback too, so no server.mu here. */
+    slot->req_store_ns += store_ns;
+    __atomic_add_fetch(&s->stats.kv_store_attempts, 1, __ATOMIC_RELAXED);
+    if (!ok) {
+        __atomic_add_fetch(&s->stats.kv_store_failures, 1, __ATOMIC_RELAXED);
+        pthread_mutex_lock(&s->mu);
+        snprintf(s->stats.last_kv_store_error,
+                 sizeof(s->stats.last_kv_store_error), "%s", err[0] ? err : "unknown");
+        pthread_mutex_unlock(&s->mu);
+        server_log(DS4_LOG_WARNING,
+                   "ds4-server: kv store failed tokens=%d reason=%s: %s",
+                   store_len, reason ? reason : "?", err[0] ? err : "unknown");
+    }
+    /* ds4_kvstore_store_live_prefix_text returns true for skipped stores too
+     * (below min tokens, prefix already on disk); only a real write counts. */
+    if (ok && store_bytes > 0) {
+        __atomic_add_fetch(&s->stats.checkpoint_saves, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&s->stats.checkpoint_save_ns, store_ns, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&s->stats.checkpoint_save_bytes, store_bytes, __ATOMIC_RELAXED);
+    }
     return ok;
 }
 
@@ -11495,6 +11645,9 @@ static void kv_cache_discard_failed_disk_entry(server *s, server_slot *slot,
 static void kv_cache_maybe_store_continued(server *s, server_slot *slot) {
     if (!s || !slot) return;
     kv_disk_cache *kc = &s->kv;
+    /* V4.1 prefill keeps the checkpoint invalid until its output head runs;
+     * staging would fail. The post-sync call stores the completed prefix. */
+    if (!ds4_session_checkpoint_valid(slot->session)) return;
     const ds4_tokens *tokens = ds4_session_tokens(slot->session);
     if (!tokens) return;
     const int target = kv_cache_slot_continued_target(s, slot, tokens->len);
@@ -11874,8 +12027,8 @@ static void slot_refresh_live_text(server *s, server_slot *slot) {
  * enough data to diagnose tokenizer-boundary and canonicalization problems.
  */
 
-#define TRACE_CACHE_BEFORE 8
-#define TRACE_CACHE_AFTER  8
+#define TRACE_CACHE_BEFORE 32
+#define TRACE_CACHE_AFTER  32
 #define TRACE_CACHE_WINDOW (TRACE_CACHE_BEFORE + 1 + TRACE_CACHE_AFTER)
 
 typedef struct {
@@ -12817,9 +12970,10 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
     if (display_current > display_total) display_current = display_total;
     double pct = display_total > 0 ? 100.0 * (double)display_current / (double)display_total : 100.0;
     double avg_tps = elapsed > 0.0 ? (double)display_current / elapsed : 0.0;
-    int interval_tokens = p->seen ? current - p->last_current : 0;
+    /* The first interval runs from the request start. */
+    int interval_tokens = p->seen ? current - p->last_current : display_current;
     if (interval_tokens < 0) interval_tokens = 0;
-    double interval_s = p->seen ? now - p->last_t : 0.0;
+    double interval_s = p->seen ? now - p->last_t : elapsed;
     double chunk_tps = interval_s > 0.0 ? (double)interval_tokens / interval_s : 0.0;
     p->last_current = current;
     p->last_t = now;
@@ -13280,8 +13434,10 @@ static bool server_cancel_pending_decode_locked(server *s, server_slot *slot) {
     return true;
 }
 
+/* Feed token and, when speculative, commit up to limit tokens; accepted
+ * holds DS4_SPEC_BLOCK_MAX entries. */
 static int server_eval_tokens(server *s, server_slot *slot, int token,
-                              bool speculative, int accepted[2], int *n_accepted,
+                              bool speculative, int limit, int *accepted, int *n_accepted,
                               char *err, size_t errlen) {
     *n_accepted = 0;
     if (!s || !slot) return 1;
@@ -13314,6 +13470,7 @@ static int server_eval_tokens(server *s, server_slot *slot, int token,
     }
     slot->decode_token = token;
     slot->decode_speculative = speculative;
+    slot->decode_limit = limit;
     slot->decode_accepted_count = 0;
     slot->decode_rc = 1;
     slot->decode_err[0] = '\0';
@@ -13354,8 +13511,8 @@ static int server_eval_tokens(server *s, server_slot *slot, int token,
 
 static int server_eval_token(server *s, server_slot *slot, int token,
                              char *err, size_t errlen) {
-    int accepted[2], count;
-    return server_eval_tokens(s, slot, token, false, accepted, &count, err, errlen);
+    int accepted[DS4_SPEC_BLOCK_MAX], count;
+    return server_eval_tokens(s, slot, token, false, 1, accepted, &count, err, errlen);
 }
 
 static long server_decode_coalesce_us(void) {
@@ -13380,8 +13537,10 @@ static void *decode_worker_main(void *arg) {
     server *s = arg;
     ds4_decode_item *items = xmalloc((size_t)s->slot_count * sizeof(*items));
     server_slot **members = xmalloc((size_t)s->slot_count * sizeof(*members));
-    int (*accepted)[2] = xmalloc((size_t)s->slot_count * sizeof(*accepted));
+    int (*accepted)[DS4_SPEC_BLOCK_MAX] = xmalloc((size_t)s->slot_count * sizeof(*accepted));
     int *n_accepted = xmalloc((size_t)s->slot_count * sizeof(*n_accepted));
+    int *limits = xmalloc((size_t)s->slot_count * sizeof(*limits));
+    const int eos_token = ds4_token_eos(s->engine);
     const long coalesce_us = server_decode_coalesce_us();
     const bool log_batches = getenv("DS4_SERVER_BATCH_LOG") != NULL;
 
@@ -13424,6 +13583,7 @@ static void *decode_worker_main(void *arg) {
                 members[count] = slot;
                 items[count].session = slot->session;
                 items[count].token = slot->decode_token;
+                limits[count] = slot->decode_limit;
                 count++;
             }
             if (!speculative) plain_count = count;
@@ -13442,8 +13602,9 @@ static void *decode_worker_main(void *arg) {
             n_accepted[i] = 1;
         }
         if (rc == 0 && count > plain_count)
-            rc = ds4_sessions_eval_batch_speculative_argmax(items + plain_count, count - plain_count,
-                    accepted + plain_count, n_accepted + plain_count, batch_err, sizeof(batch_err));
+            rc = ds4_sessions_eval_batch_speculative(items + plain_count, count - plain_count,
+                    limits + plain_count, eos_token, accepted + plain_count,
+                    n_accepted + plain_count, batch_err, sizeof(batch_err));
         if (rc != 0)
             for (int i = 0; i < count; i++) ds4_session_invalidate(items[i].session);
         pthread_mutex_unlock(&s->inference_mu);
@@ -13477,6 +13638,7 @@ static void *decode_worker_main(void *arg) {
     free(items);
     free(accepted);
     free(n_accepted);
+    free(limits);
     return NULL;
 }
 
@@ -13495,9 +13657,20 @@ static void *decode_worker_main(void *arg) {
 static void generate_job_inner(server *s, server_slot *slot, job *j) {
     char err[160];
     err[0] = '\0';
+    /* Per-request timing breakdown for /stats recent[]. lookup = cache
+     * resolution before the prefill clock, cold/sync/store = prompt legs,
+     * first_token/decode measured after prompt done. */
+    const double t_enter = now_sec();
+    double t_cold_sec = 0.0, t_sync_sec = 0.0, t_store_sec = 0.0;
+    double t_restore_sec = 0.0, t_prompt_done = 0.0, t_first_token = 0.0;
+    slot->req_store_ns = 0;
+    ds4_qwen_mtp_stats mtp_at_start;
+    ds4_session_qwen_mtp_stats(slot->session, &mtp_at_start);
     const bool multimodal = j->req.image_count != 0;
     pthread_mutex_lock(&s->inference_mu);
     const int old_pos = ds4_session_pos(slot->session);
+    /* An interrupted V4.1 prefill keeps its tokens but not a usable state. */
+    const bool live_checkpoint_valid = ds4_session_checkpoint_valid(slot->session);
     const int common = ds4_session_common_prefix(slot->session, &j->req.prompt);
     const bool live_vision_match =
         ds4_session_vision_prefix_matches(slot->session,
@@ -13527,6 +13700,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
      * live in slot_probe_reuse_locked(); below we only materialize the tier
      * the probe selected. */
     slot_reuse reuse = slot_probe_reuse(s, slot, &j->req);
+    int cache_recovery_loss = 0;
 
     if (responses_protocol &&
         j->req.responses_requires_live_tool_state &&
@@ -13685,7 +13859,9 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                    "ds4-server: live kv cache miss%s live=%d prompt=%d common=%d vision=%s reason=%s",
                    responses_protocol ? " RESPPROTO" : "",
                    old_pos, j->req.prompt.len, common,
+                   !live_checkpoint_valid ? "unknown" :
                    live_vision_match ? "match" : "mismatch",
+                   !live_checkpoint_valid ? "incomplete-checkpoint" :
                    trace_cache_miss_reason(&cache_diag));
     }
     if (multimodal && cached > 0) {
@@ -13695,20 +13871,30 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     }
     if (cached == 0) slot->continued_last_store_tokens = 0;
     if (!multimodal && s->kv.enabled && cached == 0 &&
-        old_pos >= s->kv.opt.min_tokens) {
+        live_checkpoint_valid && old_pos >= s->kv.opt.min_tokens) {
         /* Loading a disk snapshot replaces the live Metal session.  Persist the
          * current checkpoint first, otherwise a cache hit for an older prefix
          * would silently discard the newer conversation state. */
         kv_cache_store_current(s, slot, "evict");
     }
     if (!multimodal && cached == 0) {
+        const double t_restore0 = now_sec();
         disk_cached = kv_cache_try_load(s, slot, &j->req, &effective_prompt,
                                         &disk_cache_path,
                                         &disk_cache_ext_flags);
         if (disk_cached > 0) {
             cached = disk_cached;
             cache_source = "disk-text";
+            /* LOCAL: recovery accounting — this request discarded a live
+             * frontier and restored an older checkpoint. */
+            if (old_pos > 0 && old_pos > disk_cached)
+                cache_recovery_loss = old_pos - disk_cached;
             prompt_for_sync = &effective_prompt;
+            t_restore_sec = now_sec() - t_restore0;
+            pthread_mutex_lock(&s->mu);
+            s->stats.checkpoint_restores++;
+            s->stats.checkpoint_restore_ns += (uint64_t)(t_restore_sec * 1e9);
+            pthread_mutex_unlock(&s->mu);
         }
     }
     const bool responses_reasoning_state_preserved =
@@ -13722,6 +13908,13 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         j->req.responses_requires_live_reasoning &&
         !responses_reasoning_state_preserved;
     const int prompt_tokens = prompt_for_sync->len;
+    /* LOCAL PATCH */
+    pthread_mutex_lock(&s->mu);
+    s->stats.requests++;
+    if (cached > 0) s->stats.cache_hits++; else s->stats.cache_cold++;
+    s->stats.prompt_tokens += (uint64_t)prompt_tokens;
+    s->stats.cached_tokens += (uint64_t)(cached > 0 ? cached : 0);
+    pthread_mutex_unlock(&s->mu);
     /* OpenAI usage details: the reusable prefix is a cache read, while the
      * effective prompt suffix evaluated by ds4_session_sync() is written into
      * the live KV cache and can be reused by the next request. */
@@ -13827,17 +14020,25 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     {
         ds4_tokens prefix = {0};
         tokens_copy_prefix(&prefix, prompt_for_sync, cold_store_len);
-        if (server_session_sync(s, slot, &prefix, err, sizeof(err)) != 0) {
+        const double t_cold0 = now_sec();
+        int prefix_rc = server_session_sync(s, slot, &prefix, err, sizeof(err));
+        if (prefix_rc != 0) {
             ds4_tokens_free(&prefix);
             ds4_tokens_free(&effective_prompt);
             ds4_session_set_progress(slot->session, NULL, NULL);
             ds4_session_set_display_progress(slot->session, NULL, NULL);
             kv_cache_slot_restore_suppressed(slot, suppressed_continued_last,
                                              cold_store_len);
-            kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
+            if (prefix_rc != DS4_SESSION_SYNC_INTERRUPTED)
+                kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
             free(disk_cache_path);
             if (job_cancelled(j)) {
+                /* V4.1 keeps a finished prefix on cancel; save it like a chunk. */
+                if (!multimodal) kv_cache_maybe_store_continued(s, slot);
                 request_live_state_clear(s, slot);
+                pthread_mutex_lock(&s->mu);
+                s->stats.prefill_cancelled++;
+                pthread_mutex_unlock(&s->mu);
                 trace_event(s, trace_id, "cancelled during prefill");
                 return;
             }
@@ -13854,24 +14055,33 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                                              cold_store_len);
             suppressed_continued_last = -1;
         }
+        t_cold_sec = now_sec() - t_cold0;
         ds4_tokens_free(&prefix);
     }
 
+    const double t_sync0 = now_sec();
     int prompt_sync_rc = multimodal ?
         server_session_sync_multimodal(s, slot, prompt_for_sync,
                                        j->req.images, j->req.image_count,
                                        err, sizeof(err)) :
         server_session_sync(s, slot, prompt_for_sync, err, sizeof(err));
+    t_sync_sec = now_sec() - t_sync0;
     if (prompt_sync_rc != 0) {
         ds4_tokens_free(&effective_prompt);
         ds4_session_set_progress(slot->session, NULL, NULL);
         ds4_session_set_display_progress(slot->session, NULL, NULL);
         kv_cache_slot_restore_suppressed(slot, suppressed_continued_last,
                                          cold_store_len);
-        kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
+        if (prompt_sync_rc != DS4_SESSION_SYNC_INTERRUPTED)
+            kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
         free(disk_cache_path);
         if (job_cancelled(j)) {
+            /* V4.1 keeps a finished prefix on cancel; save it like a chunk. */
+            if (!multimodal) kv_cache_maybe_store_continued(s, slot);
             request_live_state_clear(s, slot);
+            pthread_mutex_lock(&s->mu);
+            s->stats.prefill_cancelled++;
+            pthread_mutex_unlock(&s->mu);
             trace_event(s, trace_id, "cancelled during prefill");
             return;
         }
@@ -13896,13 +14106,35 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     ds4_session_set_progress(slot->session, NULL, NULL);
     ds4_session_set_display_progress(slot->session, NULL, NULL);
     if (!multimodal) kv_cache_maybe_store_continued(s, slot);
+    /* LOCAL PATCH */
+    t_store_sec = (double)slot->req_store_ns / 1e9;
+    t_prompt_done = now_sec();
+    {
+        const double prefill_sec = t_prompt_done - t0;
+        pthread_mutex_lock(&s->mu);
+        if (prompt_tokens > cached && prefill_sec > 0.0)
+            s->stats.last_prefill_tps = (double)(prompt_tokens - cached) / prefill_sec;
+        /* Count fresh tokens with their compute time, only for completed
+         * prefills: a cancelled one would inflate the prefill rate. */
+        if (prompt_tokens > cached) {
+            s->stats.prefill_fresh_tokens += (uint64_t)(prompt_tokens - cached);
+            s->stats.prefill_compute_ns += (uint64_t)(t_sync_sec * 1e9);
+        }
+        s->stats.prompt_total_ns += (uint64_t)((t_prompt_done - t_enter) * 1e9);
+        pthread_mutex_unlock(&s->mu);
+    }
     server_log(DS4_LOG_PREFILL,
-               "ds4-server: %s ctx=%s%s%s prompt done %.3fs",
+               "ds4-server: %s ctx=%s%s%s prompt done %.3fs lookup=%.3fs cold=%.3fs sync=%.3fs store=%.3fs source=%s",
                j->req.kind == REQ_CHAT ? "chat" : "completion",
                ctx_span,
                req_flags[0] ? " " : "",
                req_flags,
-               now_sec() - t0);
+               now_sec() - t0,
+               t0 - t_enter,
+               t_cold_sec,
+               t_sync_sec,
+               t_store_sec,
+               cache_source);
     if (cold_store_len == prompt_for_sync->len) {
         if (!multimodal && kv_cache_store_live_prefix(s, slot, prompt_for_sync,
                                        cold_store_len, "cold")) {
@@ -13969,7 +14201,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             ds4_tokens_free(&effective_prompt);
             return;
         }
-        if (openai_live_chat) openai_stream_start(&j->req, &openai_live);
+        if (openai_live_chat) {
+            openai_stream_start(&j->req, &openai_live);
+            openai_live.buffer_tools = s->stream_tool_buffer;
+        }
         if (responses_live_chat) {
             responses_stream_init(&j->req, &responses_live);
             responses_live.active = true;
@@ -14092,11 +14327,12 @@ decode_again:
                 finish = "error";
                 break;
             }
-        } else if (s->batched_mode && s->qwen4_batch_mtp &&
+        } else if (s->batched_mode && s->batch_speculative &&
                    max_tokens - completion >= 2 && !j->req.ignore_eos &&
                    (!ds4_engine_mtp_exact_sampling(s->engine) || temperature == 0.0f) &&
                    getenv("DS4_MTP_SPEC_DISABLE") == NULL) {
-            if (server_eval_tokens(s, slot, token, true, toks, &ntok, err, sizeof(err)) != 0) {
+            if (server_eval_tokens(s, slot, token, true, max_tokens - completion,
+                                   toks, &ntok, err, sizeof(err)) != 0) {
                 finish = "error";
                 break;
             }
@@ -14138,11 +14374,13 @@ decode_again:
             char *piece = ds4_token_text(s->engine, token, &piece_len);
             ds4_session_note_output(slot->session, token);
             completion++;
+            if (completion == 1) t_first_token = now_sec();
             kept++;
 
             trace_piece(s, trace_id, piece, piece_len);
             buf_append(&text, piece, piece_len);
             const bool was_thinking = thinking.inside;
+            if (was_thinking) j->req.reasoning_tokens++;
             if (!dsml_decode_state_is_tool(dsml_tracker.decode))
                 thinking_state_feed(&thinking, piece, piece_len);
             if (j->req.kind == REQ_CHAT && j->req.has_tools) {
@@ -14417,7 +14655,8 @@ decode_again:
             tool_calls_free(&test_calls);
         }
         if (!completed_truncation) {
-            if (!j->req.stream && !dsml_recovery_attempted && completion < max_tokens) {
+            if ((!j->req.stream || openai_stream_retry_ok(openai_live_chat, &openai_live)) && !dsml_recovery_attempted &&
+                completion < max_tokens) {
                 int recovery_tokens = 0;
                 char recovery_err[160] = {0};
                 server_log(DS4_LOG_WARNING,
@@ -14446,6 +14685,7 @@ decode_again:
                                 recovery_tokens);
                     buf_free(&repaired);
                     buf_free(&text);
+                    if (openai_live_chat) openai_stream_restart(&j->req, &openai_live);
                     goto decode_again;
                 }
                 finish = "error";
@@ -14470,6 +14710,58 @@ decode_again:
                             decode_t0,
                             &last_decode_log_t,
                             &last_decode_log_completion);
+    }
+    /* LOCAL PATCH */
+    {
+        const double t_end = now_sec();
+        const double decode_sec = t_end - decode_t0;
+        ds4_qwen_mtp_stats mtp_now;
+        ds4_session_qwen_mtp_stats(slot->session, &mtp_now);
+        server_req_record rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.at_s = t_end - s->started_at;
+        rec.kind = j->req.kind == REQ_CHAT ? "chat" : "completion";
+        rec.pos = old_pos;
+        rec.prompt_tokens = prompt_tokens;
+        rec.cached_tokens = cached;
+        rec.lookup_ns = (uint64_t)((t0 - t_enter) * 1e9);
+        rec.restore_ns = (uint64_t)(t_restore_sec * 1e9);
+        rec.cold_ns = (uint64_t)(t_cold_sec * 1e9);
+        rec.prefill_ns = (uint64_t)(t_sync_sec * 1e9);
+        rec.store_ns = slot->req_store_ns;
+        rec.prompt_ns = t_prompt_done > 0.0 ?
+            (uint64_t)((t_prompt_done - t_enter) * 1e9) : 0;
+        rec.first_token_ns = t_first_token > 0.0 ?
+            (uint64_t)((t_first_token - decode_t0) * 1e9) : 0;
+        rec.decode_tokens = completion > 0 ? completion : 0;
+        rec.decode_ns = (uint64_t)(decode_sec * 1e9);
+        rec.mtp_cycles = mtp_now.cycles - mtp_at_start.cycles;
+        rec.mtp_committed = mtp_now.committed - mtp_at_start.committed;
+        snprintf(rec.source, sizeof(rec.source), "%s", cache_source);
+        snprintf(rec.finish, sizeof(rec.finish), "%s", finish ? finish : "");
+        if (cache_recovery_loss > 0) {
+            rec.frontier_loss_tokens = cache_recovery_loss;
+            rec.replayed_tokens = prompt_tokens > cached ? prompt_tokens - cached : 0;
+            rec.replay_ns = rec.prefill_ns;
+        }
+        pthread_mutex_lock(&s->mu);
+        s->stats.generated_tokens += (uint64_t)(completion > 0 ? completion : 0);
+        if (completion > 0 && decode_sec > 0.0)
+            s->stats.last_decode_tps = (double)completion / decode_sec;
+        s->stats.decode_tokens += (uint64_t)(completion > 0 ? completion : 0);
+        s->stats.decode_ns += rec.decode_ns;
+        s->stats.first_token_ns += rec.first_token_ns;
+        if (cache_recovery_loss > 0) {
+            s->stats.cache_recoveries++;
+            s->stats.replayed_tokens += (uint64_t)rec.replayed_tokens;
+            s->stats.replay_ns += rec.replay_ns;
+        }
+        rec.seq = ++s->recent_seq;
+        if (s->recent_len < SERVER_RECENT_MAX) s->recent_len++;
+        memmove(&s->recent[1], &s->recent[0],
+                (size_t)(s->recent_len - 1) * sizeof(rec));
+        s->recent[0] = rec;
+        pthread_mutex_unlock(&s->mu);
     }
 
     if (j->req.stream && !structured_stream && text.len > plain_stream_pos) {
@@ -14516,7 +14808,7 @@ decode_again:
              * Semantic repair is intentionally avoided: if the parser cannot
              * execute the block, feed the model a tool error and the protocol
              * reminder so it owns the corrected next action. */
-            if (!j->req.stream && !dsml_recovery_attempted &&
+            if ((!j->req.stream || openai_stream_retry_ok(openai_live_chat, &openai_live)) && !dsml_recovery_attempted &&
                 strcmp(final_finish, "length") != 0 && !client_stop &&
                 completion < max_tokens) {
                 int recovery_tokens = 0;
@@ -14550,6 +14842,7 @@ decode_again:
                     free(parsed_reasoning);
                     tool_calls_free(&parsed_calls);
                     buf_free(&text);
+                    if (openai_live_chat) openai_stream_restart(&j->req, &openai_live);
                     goto decode_again;
                 }
                 final_finish = "error";
@@ -15000,11 +15293,385 @@ static void dispatch_jobs_locked(server *s) {
     }
 }
 
-static bool enqueue(server *s, job *j) {
+/* LOCAL PATCH */
+static double process_rss_mb(void) {
+#ifdef __APPLE__
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                  (task_info_t)&info, &count) == KERN_SUCCESS)
+        return (double)info.resident_size / (1024.0 * 1024.0);
+#endif
+    return 0.0;
+}
+
+/* phys_footprint counts wired/mapped model pages that resident_size omits. */
+static double process_footprint_mb(void) {
+#ifdef __APPLE__
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO,
+                  (task_info_t)&info, &count) == KERN_SUCCESS)
+        return (double)info.phys_footprint / (1024.0 * 1024.0);
+#endif
+    return 0.0;
+}
+
+typedef struct {
+    double peak_footprint_mb;
+    uint64_t cpu_user_ns, cpu_sys_ns, disk_read_bytes, disk_write_bytes, pageins;
+} process_usage;
+
+static process_usage process_usage_now(void) {
+    process_usage u = {0};
+#ifdef __APPLE__
+    struct rusage_info_v4 ri;
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0) {
+        static mach_timebase_info_data_t tb;
+        if (tb.denom == 0) mach_timebase_info(&tb);
+        const double scale = tb.denom ? (double)tb.numer / (double)tb.denom : 1.0;
+        u.peak_footprint_mb = (double)ri.ri_lifetime_max_phys_footprint / (1024.0 * 1024.0);
+        u.cpu_user_ns = (uint64_t)((double)ri.ri_user_time * scale);
+        u.cpu_sys_ns = (uint64_t)((double)ri.ri_system_time * scale);
+        u.disk_read_bytes = ri.ri_diskio_bytesread;
+        u.disk_write_bytes = ri.ri_diskio_byteswritten;
+        u.pageins = ri.ri_pageins;
+    }
+#endif
+    return u;
+}
+
+/* kern.memorystatus_vm_pressure_level: 1 normal, 2 warn, 4 critical. */
+static const char *system_memory_pressure(void) {
+#ifdef __APPLE__
+    int level = 0;
+    size_t len = sizeof(level);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &len, NULL, 0) == 0) {
+        if (level == 1) return "normal";
+        if (level == 2) return "warn";
+        if (level >= 4) return "critical";
+    }
+#endif
+    return "unknown";
+}
+
+/* The /stats GPU fields come from Metal-only helpers.  CPU (DS4_NO_GPU) and
+ * non-Apple builds report them as unavailable instead of failing to link. */
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+static int stats_gpu_thermal_state(void) { return ds4_gpu_thermal_state(); }
+static const char *stats_gpu_tensor_route(void) { return ds4_gpu_tensor_route_name(); }
+static uint64_t stats_gpu_allocated(void) { return ds4_gpu_current_allocated_size(); }
+static uint64_t stats_gpu_working_set(void) { return ds4_gpu_recommended_working_set_size(); }
+static int stats_gpu_stream_expert_cache(ds4_gpu_stream_expert_stats *out) {
+    return ds4_gpu_stream_expert_cache_stats(out);
+}
+#else
+static int stats_gpu_thermal_state(void) { return -1; }
+static const char *stats_gpu_tensor_route(void) { return "none"; }
+static uint64_t stats_gpu_allocated(void) { return 0; }
+static uint64_t stats_gpu_working_set(void) { return 0; }
+static int stats_gpu_stream_expert_cache(ds4_gpu_stream_expert_stats *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    return 0;
+}
+#endif
+
+static const char *thermal_state_name(void) {
+    switch (stats_gpu_thermal_state()) {
+    case 0: return "nominal";
+    case 1: return "fair";
+    case 2: return "serious";
+    case 3: return "critical";
+    default: return "unknown";
+    }
+}
+
+static double system_swap_used_mb(void) {
+#ifdef __APPLE__
+    struct xsw_usage sw;
+    size_t len = sizeof(sw);
+    if (sysctlbyname("vm.swapusage", &sw, &len, NULL, 0) == 0)
+        return (double)sw.xsu_used / (1024.0 * 1024.0);
+#endif
+    return 0.0;
+}
+
+/* Build /stats JSON into out.  Used by send_stats and DS4_SERVER_TEST. */
+static void format_stats_json(server *s, buf *out) {
+    buf slots = {0};
+    pthread_mutex_lock(&s->mu);
+    server_stats st = s->stats;
+    int queue_depth = 0;
+    for (job *j = s->head; j; j = j->next) queue_depth++;
+    bool busy = false;
+    int live_tokens = 0;
+    int ctx_size = s->ctx_size;
+    buf_puts(&slots, "[");
+    for (int i = 0; i < s->slot_count; i++) {
+        const server_slot *sl = &s->slots[i];
+        const bool sl_busy = sl->busy || sl->running != NULL;
+        const int pos = sl->session ? ds4_session_pos(sl->session) : 0;
+        if (sl_busy) busy = true;
+        live_tokens += pos;
+        buf_printf(&slots, "%s{\"id\":%d,\"busy\":%s,\"live_tokens\":%d,\"ctx\":%d}",
+                   i ? "," : "", sl->id, sl_busy ? "true" : "false", pos,
+                   sl->session ? ds4_session_ctx(sl->session) : ctx_size);
+    }
+    buf_puts(&slots, "]");
+    const int clients = s->clients;
+    server_req_record *recent = NULL;
+    int recent_len = s->recent_len;
+    if (recent_len > 0) {
+        recent = xmalloc((size_t)recent_len * sizeof(*recent));
+        memcpy(recent, s->recent, (size_t)recent_len * sizeof(*recent));
+    }
+    pthread_mutex_unlock(&s->mu);
+    st.kv_store_attempts = __atomic_load_n(&s->stats.kv_store_attempts, __ATOMIC_RELAXED);
+    st.kv_store_failures = __atomic_load_n(&s->stats.kv_store_failures, __ATOMIC_RELAXED);
+    st.checkpoint_saves = __atomic_load_n(&s->stats.checkpoint_saves, __ATOMIC_RELAXED);
+    st.checkpoint_save_ns = __atomic_load_n(&s->stats.checkpoint_save_ns, __ATOMIC_RELAXED);
+    st.checkpoint_save_bytes = __atomic_load_n(&s->stats.checkpoint_save_bytes, __ATOMIC_RELAXED);
+    ds4_qwen_mtp_stats mtp;
+    memset(&mtp, 0, sizeof(mtp));
+    if (s->slot_count > 0 && s->slots[0].session) {
+        /* inference_mu is held for a whole request, so taking it here
+         * would stall /stats for the entire prefill.  The counters are
+         * monotonically increasing uint64 fields; a lock-free read may be
+         * one cycle stale, which is fine for a 1 s poll. */
+        ds4_session_qwen_mtp_stats(s->slots[0].session, &mtp);
+    } else if (s->engine) {
+        /* No live session yet: --mtp arms draft tokens > 0 on Qwen. */
+        mtp.enabled = ds4_engine_mtp_draft_tokens(s->engine) > 0;
+        mtp.active = mtp.enabled;
+    }
+    const process_usage pu = process_usage_now();
+    const double footprint_mb = process_footprint_mb();
+    const double rss_mb = process_rss_mb();
+    const double swap_mb = system_swap_used_mb();
+    uint64_t kv_used = 0, kv_budget = 0;
+    int kv_files = 0;
+    bool kv_enabled = false;
+    char *kv_dir = NULL;
+    pthread_mutex_lock(&s->kv_mu);
+    kv_enabled = s->kv.enabled;
+    if (kv_enabled) {
+        kv_budget = s->kv.budget_bytes;
+        kv_files = s->kv.len;
+        for (int i = 0; i < s->kv.len; i++) kv_used += s->kv.entry[i].file_size;
+        if (s->kv.dir) kv_dir = xstrdup(s->kv.dir);
+    }
+    pthread_mutex_unlock(&s->kv_mu);
+    buf_puts(out, "{\"model\":");
+    json_escape(out, s->engine ? ds4_engine_model_name(s->engine) : "test-model");
+    buf_puts(out, ",\"model_path\":");
+    json_escape(out, s->model_path ? s->model_path : "");
+    buf_puts(out, ",\"kv_disk\":{\"enabled\":");
+    buf_puts(out, kv_enabled ? "true" : "false");
+    buf_puts(out, ",\"dir\":");
+    json_escape(out, kv_dir ? kv_dir : "");
+    buf_printf(out, ",\"used_mb\":%.1f,\"budget_mb\":%.1f,\"files\":%d}",
+               (double)kv_used / (1024.0 * 1024.0),
+               (double)kv_budget / (1024.0 * 1024.0), kv_files);
+    free(kv_dir);
+    buf_printf(out,
+        ",\"uptime_s\":%.0f,"
+        "\"busy\":%s,"
+        "\"queue_depth\":%d,"
+        "\"clients\":%d,"
+        "\"live_tokens\":%d,"
+        "\"ctx_size\":%d,"
+        "\"slot_count\":%d,"
+        "\"rss_mb\":%.1f,"
+        "\"footprint_mb\":%.1f,"
+        "\"swap_used_mb\":%.1f,"
+        "\"tensor_route\":\"%s\","
+        "\"requests\":%llu,"
+        "\"queue_rejected\":%llu,"
+        "\"queue_dropped_disconnected\":%llu,"
+        "\"prefill_cancelled\":%llu,"
+        "\"prompt_tokens\":%llu,"
+        "\"cached_tokens\":%llu,"
+        "\"generated_tokens\":%llu,"
+        "\"last_prefill_tps\":%.2f,"
+        "\"last_decode_tps\":%.2f,"
+        "\"cache\":{\"hits\":%llu,\"cold\":%llu},"
+        "\"slots\":%s",
+        s->started_at > 0.0 ? now_sec() - s->started_at : 0.0,
+        busy ? "true" : "false",
+        queue_depth,
+        clients,
+        live_tokens,
+        ctx_size,
+        s->slot_count,
+        rss_mb,
+        footprint_mb,
+        swap_mb,
+        stats_gpu_tensor_route(),
+        (unsigned long long)st.requests,
+        (unsigned long long)st.queue_rejected,
+        (unsigned long long)st.queue_dropped_disconnected,
+        (unsigned long long)st.prefill_cancelled,
+        (unsigned long long)st.prompt_tokens,
+        (unsigned long long)st.cached_tokens,
+        (unsigned long long)st.generated_tokens,
+        st.last_prefill_tps,
+        st.last_decode_tps,
+        (unsigned long long)st.cache_hits,
+        (unsigned long long)st.cache_cold,
+        slots.ptr ? slots.ptr : "[]");
+    buf_free(&slots);
+    buf_printf(out,
+        ",\"mem\":{\"footprint_mb\":%.1f,\"peak_footprint_mb\":%.1f,\"rss_mb\":%.1f,"
+        "\"metal_allocated_mb\":%.1f,\"metal_working_set_mb\":%.1f,\"swap_used_mb\":%.1f,"
+        "\"pressure\":\"%s\",\"thermal\":\"%s\"}",
+        footprint_mb, pu.peak_footprint_mb, rss_mb,
+        (double)stats_gpu_allocated() / (1024.0 * 1024.0),
+        (double)stats_gpu_working_set() / (1024.0 * 1024.0),
+        swap_mb, system_memory_pressure(), thermal_state_name());
+    buf_printf(out,
+        ",\"proc\":{\"cpu_user_ns\":%llu,\"cpu_sys_ns\":%llu,\"disk_read_bytes\":%llu,"
+        "\"disk_write_bytes\":%llu,\"pageins\":%llu}",
+        (unsigned long long)pu.cpu_user_ns, (unsigned long long)pu.cpu_sys_ns,
+        (unsigned long long)pu.disk_read_bytes, (unsigned long long)pu.disk_write_bytes,
+        (unsigned long long)pu.pageins);
+    buf_printf(out,
+        ",\"totals\":{\"prefill_fresh_tokens\":%llu,\"prefill_compute_ns\":%llu,"
+        "\"prompt_total_ns\":%llu,\"decode_tokens\":%llu,\"decode_ns\":%llu,"
+        "\"first_token_ns\":%llu,\"checkpoint_saves\":%llu,\"checkpoint_save_ns\":%llu,"
+        "\"checkpoint_save_bytes\":%llu,\"checkpoint_restores\":%llu,"
+        "\"checkpoint_restore_ns\":%llu,"
+        "\"cache_recoveries\":%llu,\"replayed_tokens\":%llu,"
+        "\"replay_ns\":%llu,"
+        "\"kv_store_attempts\":%llu,\"kv_store_failures\":%llu,"
+        "\"last_kv_store_error\":",
+        (unsigned long long)st.prefill_fresh_tokens, (unsigned long long)st.prefill_compute_ns,
+        (unsigned long long)st.prompt_total_ns, (unsigned long long)st.decode_tokens,
+        (unsigned long long)st.decode_ns, (unsigned long long)st.first_token_ns,
+        (unsigned long long)st.checkpoint_saves, (unsigned long long)st.checkpoint_save_ns,
+        (unsigned long long)st.checkpoint_save_bytes, (unsigned long long)st.checkpoint_restores,
+        (unsigned long long)st.checkpoint_restore_ns,
+        (unsigned long long)st.cache_recoveries, (unsigned long long)st.replayed_tokens,
+        (unsigned long long)st.replay_ns,
+        (unsigned long long)st.kv_store_attempts,
+        (unsigned long long)st.kv_store_failures);
+    json_escape(out, st.last_kv_store_error);
+    buf_puts(out, "}");
+    buf_printf(out,
+        ",\"mtp\":{\"enabled\":%s,\"active\":%s,\"max_ctx\":%u,\"pos\":%d,"
+        "\"cycles\":%llu,\"accepted\":%llu,\"committed\":%llu,\"rows_cycles\":%llu,"
+        "\"batch_cycles\":%llu,\"setup_ns\":%.0f,\"verify_ns\":%.0f,\"rollback_ns\":%.0f,"
+        "\"draft_ns\":%.0f,\"total_ns\":%.0f}",
+        mtp.enabled ? "true" : "false", mtp.active ? "true" : "false",
+        (unsigned)mtp.max_ctx, mtp.pos,
+        (unsigned long long)mtp.cycles, (unsigned long long)mtp.accepted,
+        (unsigned long long)mtp.committed, (unsigned long long)mtp.rows_cycles,
+        (unsigned long long)mtp.batch_cycles,
+        mtp.setup_ms * 1e6, mtp.verify_ms * 1e6, mtp.rollback_ms * 1e6,
+        mtp.draft_ms * 1e6, mtp.total_ms * 1e6);
+    buf_printf(out, ",\"ple\":{\"mode\":\"%s\"}",
+               s->engine ? ds4_engine_ple_mode(s->engine) : "off");
+    {
+        ds4_gpu_stream_expert_stats sx;
+        if (stats_gpu_stream_expert_cache(&sx) && sx.enabled) {
+            const uint64_t lookups = sx.hits + sx.misses;
+            const double hit_rate = lookups ? (double)sx.hits / (double)lookups : 0.0;
+            buf_printf(out,
+                ",\"ssd_experts\":{\"enabled\":true,\"budget\":%u,\"entries\":%u,"
+                "\"expert_bytes\":%llu,\"cache_bytes\":%llu,"
+                "\"hits\":%llu,\"misses\":%llu,\"hit_rate\":%.4f,"
+                "\"evictions\":%llu,\"buffer_allocs\":%llu,\"buffer_reuses\":%llu,"
+                "\"pread_bytes\":%llu,\"pread_ms\":%.3f,\"decode_tokens\":%llu,"
+                "\"selected_calls\":%llu,\"selected_sync_ms\":%.3f,"
+                "\"selected_copy_ms\":%.3f,\"selected_bind_ms\":%.3f,"
+                "\"load_calls\":%llu,\"load_prepare_ms\":%.3f,"
+                "\"load_pread_ms\":%.3f,\"load_install_ms\":%.3f,"
+                "\"reuse_scan_calls\":%llu,\"reuse_scan_ms\":%.3f,"
+                "\"all_resident_layers\":%llu,\"mixed_layers\":%llu,"
+                "\"all_missing_layers\":%llu,"
+                "\"handshake_layers\":%llu,\"handshake_wait_ms\":%.3f,"
+                "\"handshake_service_ms\":%.3f}",
+                sx.budget, sx.entries,
+                (unsigned long long)sx.expert_bytes, (unsigned long long)sx.cache_bytes,
+                (unsigned long long)sx.hits, (unsigned long long)sx.misses, hit_rate,
+                (unsigned long long)sx.evictions,
+                (unsigned long long)sx.buffer_allocs, (unsigned long long)sx.buffer_reuses,
+                (unsigned long long)sx.pread_bytes, sx.pread_ms,
+                (unsigned long long)sx.decode_tokens,
+                (unsigned long long)sx.selected_calls, sx.selected_sync_ms,
+                sx.selected_copy_ms, sx.selected_bind_ms,
+                (unsigned long long)sx.load_calls, sx.load_prepare_ms,
+                sx.load_pread_ms, sx.load_install_ms,
+                (unsigned long long)sx.reuse_scan_calls, sx.reuse_scan_ms,
+                (unsigned long long)sx.all_resident_layers,
+                (unsigned long long)sx.mixed_layers,
+                (unsigned long long)sx.all_missing_layers,
+                (unsigned long long)sx.handshake_layers,
+                sx.handshake_wait_ms, sx.handshake_service_ms);
+        } else {
+            buf_puts(out, ",\"ssd_experts\":{\"enabled\":false}");
+        }
+    }
+    buf_puts(out, ",\"recent\":[");
+    for (int i = 0; i < recent_len; i++) {
+        const server_req_record *r = &recent[i];
+        buf_printf(out,
+            "%s{\"seq\":%llu,\"at_s\":%.3f,\"kind\":\"%s\",\"pos\":%d,"
+            "\"prompt_tokens\":%d,\"cached_tokens\":%d,\"fresh_tokens\":%d,"
+            "\"lookup_ns\":%llu,\"restore_ns\":%llu,\"cold_ns\":%llu,\"prefill_ns\":%llu,"
+            "\"store_ns\":%llu,\"prompt_ns\":%llu,\"first_token_ns\":%llu,"
+            "\"decode_tokens\":%d,\"decode_ns\":%llu,\"mtp_cycles\":%llu,"
+            "\"mtp_committed\":%llu,\"source\":\"%s\",\"finish\":\"%s\","
+            "\"frontier_loss_tokens\":%d,\"replayed_tokens\":%d,\"replay_ns\":%llu}",
+            i ? "," : "", (unsigned long long)r->seq, r->at_s, r->kind, r->pos,
+            r->prompt_tokens, r->cached_tokens, r->prompt_tokens - r->cached_tokens,
+            (unsigned long long)r->lookup_ns, (unsigned long long)r->restore_ns,
+            (unsigned long long)r->cold_ns, (unsigned long long)r->prefill_ns,
+            (unsigned long long)r->store_ns, (unsigned long long)r->prompt_ns,
+            (unsigned long long)r->first_token_ns, r->decode_tokens,
+            (unsigned long long)r->decode_ns, (unsigned long long)r->mtp_cycles,
+            (unsigned long long)r->mtp_committed, r->source, r->finish,
+            r->frontier_loss_tokens, r->replayed_tokens,
+            (unsigned long long)r->replay_ns);
+    }
+    buf_puts(out, "]}");
+    free(recent);
+}
+
+static bool send_health(server *s, int fd) {
+    buf b = {0};
+    buf_puts(&b, "{\"status\":\"ok\",\"model\":");
+    json_escape(&b, ds4_engine_model_name(s->engine));
+    buf_printf(&b, ",\"uptime_s\":%.0f}\n", now_sec() - s->started_at);
+    bool ok = http_response(fd, s->enable_cors, 200, "application/json", b.ptr);
+    buf_free(&b);
+    return ok;
+}
+
+static bool send_stats(server *s, int fd) {
+    buf b = {0};
+    format_stats_json(s, &b);
+    buf_puts(&b, "\n");
+    bool ok = http_response(fd, s->enable_cors, 200, "application/json", b.ptr);
+    buf_free(&b);
+    return ok;
+}
+
+typedef enum { ENQUEUE_OK, ENQUEUE_STOPPING, ENQUEUE_FULL } enqueue_result;
+
+static enqueue_result enqueue(server *s, job *j) {
     pthread_mutex_lock(&s->mu);
     if (s->stopping) {
         pthread_mutex_unlock(&s->mu);
-        return false;
+        return ENQUEUE_STOPPING;
+    }
+    if (s->max_queue_depth > 0) {
+        int depth = 0;
+        for (job *it = s->head; it; it = it->next) depth++;
+        if (depth >= s->max_queue_depth) {
+            s->stats.queue_rejected++;
+            pthread_mutex_unlock(&s->mu);
+            return ENQUEUE_FULL;
+        }
     }
     if (s->tail) s->tail->next = j; else s->head = j;
     s->tail = j;
@@ -15015,7 +15682,7 @@ static bool enqueue(server *s, job *j) {
         pthread_cond_signal(&s->cv);
     }
     pthread_mutex_unlock(&s->mu);
-    return true;
+    return ENQUEUE_OK;
 }
 
 static job *dequeue(server *s) {
@@ -15319,6 +15986,7 @@ static void server_cancel_job(server *s, job *j) {
         detached = true;
         break;
     }
+    if (detached) s->stats.queue_dropped_disconnected++;
     if (!detached && s->batched_mode) {
         for (int i = 0; i < s->slot_count; i++) {
             server_slot *slot = &s->slots[i];
@@ -15387,6 +16055,31 @@ static void *client_main(void *arg) {
         http_request_free(&hr);
         goto done;
     }
+    /* LOCAL PATCH */
+    if (!strcmp(hr.method, "GET") &&
+        (!strcmp(hr.path, "/health") || !strcmp(hr.path, "/v1/health")))
+    {
+        send_health(s, fd);
+        http_request_free(&hr);
+        goto done;
+    }
+    if (!strcmp(hr.method, "GET") &&
+        (!strcmp(hr.path, "/stats") || !strcmp(hr.path, "/v1/stats")))
+    {
+        send_stats(s, fd);
+        http_request_free(&hr);
+        goto done;
+    }
+    if (!strcmp(hr.method, "GET") &&
+        (!strcmp(hr.path, "/dashboard") || !strcmp(hr.path, "/dashboard/")))
+    {
+        /* Live stats page embedded at build time from dashboard.html; served
+         * same-origin so it can poll /stats without --cors. */
+        http_response(fd, s->enable_cors, 200, "text/html; charset=utf-8",
+                      dashboard_html);
+        http_request_free(&hr);
+        goto done;
+    }
     const char *model_path_prefix = "/v1/models/";
     const size_t model_path_prefix_len = strlen(model_path_prefix);
     if (!strcmp(hr.method, "GET") &&
@@ -15443,8 +16136,11 @@ static void *client_main(void *arg) {
     pthread_mutex_init(&j.mu, NULL);
     pthread_cond_init(&j.cv, NULL);
 
-    if (!enqueue(s, &j)) {
-        http_error(fd, s->enable_cors, 503, "server shutting down");
+    const enqueue_result queued = enqueue(s, &j);
+    if (queued != ENQUEUE_OK) {
+        http_error(fd, s->enable_cors, 503,
+                   queued == ENQUEUE_FULL ? "server queue is full; retry later" :
+                                            "server shutting down");
         pthread_cond_destroy(&j.cv);
         pthread_mutex_destroy(&j.mu);
         request_free(&j.req);
@@ -15523,6 +16219,10 @@ typedef struct {
     bool enable_cors;
     int batched_sessions;
     int mixed_prefill_quantum;
+    int max_queue_depth;
+    /* OpenAI chat streams send tool calls whole after they parse, so an
+     * invalid call can get the same model-visible retry as non-streaming. */
+    bool stream_tool_buffer;
 } server_config;
 
 static int parse_int_arg(const char *s, const char *opt) {
@@ -15658,6 +16358,10 @@ static ds4_backend default_server_backend(void) {
 #endif
 }
 
+/* Measured on GB10, V4.1 --ssd-streaming, 4 sessions, 897-token prompts:
+ * 1024 vs 128 cut total time 33% (target) and 42% (DSpark). */
+#define SERVER_STREAMING_MIXED_PREFILL_QUANTUM 1024
+
 static server_config parse_options(int argc, char **argv) {
     server_config c = {
         .engine = {
@@ -15676,6 +16380,7 @@ static server_config parse_options(int argc, char **argv) {
     c.kv_cache = kv_cache_default_options();
 
     bool directional_steering_scale_set = false;
+    bool mixed_prefill_quantum_set = false;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
@@ -15767,6 +16472,7 @@ static server_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--mixed-prefill-quantum")) {
             c.mixed_prefill_quantum =
                 parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+            mixed_prefill_quantum_set = true;
         } else if (!strcmp(arg, "--kv-disk-dir")) {
             c.kv_disk_dir = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--kv-disk-space-mb")) {
@@ -15785,6 +16491,10 @@ static server_config parse_options(int argc, char **argv) {
             c.kv_cache_reject_different_quant = true;
         } else if (!strcmp(arg, "--disable-exact-dsml-tool-replay")) {
             c.disable_exact_dsml_tool_replay = true;
+        } else if (!strcmp(arg, "--stream-tool-buffer")) {
+            c.stream_tool_buffer = true;
+        } else if (!strcmp(arg, "--max-queue-depth")) {
+            c.max_queue_depth = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--tool-memory-max-ids")) {
             c.tool_memory_max_ids = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--quality")) {
@@ -15883,6 +16593,11 @@ static server_config parse_options(int argc, char **argv) {
     }
     if (c.engine.directional_steering_file && !directional_steering_scale_set) {
         c.engine.directional_steering_ffn = 1.0f;
+    }
+    /* Under 256 tokens V4.1 streaming prefill takes the 8-row step path, one
+     * expert read per 8 tokens, so a 128 quantum starves queued prompts. */
+    if (c.engine.ssd_streaming && !mixed_prefill_quantum_set) {
+        c.mixed_prefill_quantum = SERVER_STREAMING_MIXED_PREFILL_QUANTUM;
     }
     char tp_err[256];
     if (!ds4_tp_adopt_distributed_options(&c.engine.tp,
@@ -16037,14 +16752,20 @@ int main(int argc, char **argv) {
     s.ctx_size = cfg.ctx_size;
     s.slot_count = slot_count;
     s.batched_mode = cfg.batched_sessions > 0;
-    s.qwen4_batch_mtp = cfg.engine.backend == DS4_BACKEND_METAL &&
-                       ds4_engine_is_qwen4(engine) && ds4_engine_mtp_draft_tokens(engine) > 1;
+    s.batch_speculative = ds4_engine_mtp_draft_tokens(engine) > 1 &&
+        ((cfg.engine.backend == DS4_BACKEND_METAL && ds4_engine_is_qwen4(engine)) ||
+         ds4_engine_is_deepseek41(engine));
     s.mixed_prefill_quantum = cfg.mixed_prefill_quantum;
     s.last_prefill_slot = slot_count - 1;
     s.default_tokens = cfg.default_tokens;
     s.disable_exact_dsml_tool_replay = cfg.disable_exact_dsml_tool_replay;
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
     s.enable_cors = cfg.enable_cors;
+    s.max_queue_depth = cfg.max_queue_depth;
+    s.stream_tool_buffer = cfg.stream_tool_buffer;
+    /* LOCAL PATCH */
+    s.started_at = now_sec();
+    s.model_path = cfg.engine.model_path;
     s.slots = xmalloc((size_t)slot_count * sizeof(*s.slots));
     memset(s.slots, 0, (size_t)slot_count * sizeof(*s.slots));
     if (s.batched_mode) {
@@ -16079,6 +16800,17 @@ int main(int argc, char **argv) {
         }
     }
 
+    {
+        const double t0 = now_sec();
+        if (ds4_engine_prepare_drafter(engine)) {
+            const double dt = now_sec() - t0;
+            if (dt >= 0.5)
+                server_log(DS4_LOG_DEFAULT, "ds4-server: DSpark drafter copied to the accelerator in %.1fs", dt);
+        } else {
+            server_log(DS4_LOG_DEFAULT,
+                       "ds4-server: DSpark drafter preload failed; the first draft will load it");
+        }
+    }
     if (cfg.kv_disk_dir) {
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
@@ -16094,7 +16826,7 @@ int main(int argc, char **argv) {
                    server_prefill_quantum_for(&s, false),
                    server_prefill_quantum_for(&s, true),
                    server_decode_coalesce_us());
-        if (ds4_engine_mtp_draft_tokens(engine) > 1 && !s.qwen4_batch_mtp) {
+        if (ds4_engine_mtp_draft_tokens(engine) > 1 && !s.batch_speculative) {
             server_log(DS4_LOG_DEFAULT,
                        "ds4-server: MTP speculative decoding is disabled while native session batching is active");
         }
@@ -16284,6 +17016,17 @@ static void test_mixed_prefill_quantum_option(void) {
     TEST_ASSERT(server_prefill_quantum_for(&s, true) == 2048);
     s.mixed_prefill_quantum = defaults.mixed_prefill_quantum;
     TEST_ASSERT(server_prefill_quantum_for(&s, true) == 128);
+
+    char *streaming_argv[] = {"ds4-server", "--ssd-streaming"};
+    server_config streaming = parse_options(2, streaming_argv);
+    TEST_ASSERT(streaming.mixed_prefill_quantum ==
+                SERVER_STREAMING_MIXED_PREFILL_QUANTUM);
+
+    char *streaming_custom_argv[] = {
+        "ds4-server", "--ssd-streaming", "--mixed-prefill-quantum", "128"
+    };
+    server_config streaming_custom = parse_options(4, streaming_custom_argv);
+    TEST_ASSERT(streaming_custom.mixed_prefill_quantum == 128);
 }
 
 /* Reuse-aware slot routing: the probe must recognize every way a request
@@ -17657,6 +18400,7 @@ static void test_openai_stream_usage_reports_cache_details(void) {
     r.stream_include_usage = true;
     r.cache_read_tokens = 7;
     r.cache_write_tokens = 3;
+    r.reasoning_tokens = 5; /* clamped to completion_tokens */
 
     TEST_ASSERT(sse_done(sv[0], &r, "chatcmpl_usage", 10, 2));
     shutdown(sv[0], SHUT_WR);
@@ -17668,6 +18412,7 @@ static void test_openai_stream_usage_reports_cache_details(void) {
     TEST_ASSERT(strstr(out, "\"prompt_tokens_details\":{") != NULL);
     TEST_ASSERT(strstr(out, "\"cached_tokens\":7") != NULL);
     TEST_ASSERT(strstr(out, "\"cache_write_tokens\":3") != NULL);
+    TEST_ASSERT(strstr(out, "\"completion_tokens_details\":{\"reasoning_tokens\":2}") != NULL);
     TEST_ASSERT(strstr(out, "data: [DONE]") != NULL);
 
     free(out);
@@ -17725,6 +18470,7 @@ static void test_responses_usage_reports_cache_details(void) {
     r.api = API_RESPONSES;
     r.cache_read_tokens = 7;
     r.cache_write_tokens = 3;
+    r.reasoning_tokens = 1;
 
     int sv[2];
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -17743,6 +18489,7 @@ static void test_responses_usage_reports_cache_details(void) {
     TEST_ASSERT(strstr(out, "\"cached_tokens\":7") != NULL);
     TEST_ASSERT(strstr(out, "\"cache_write_tokens\":3") != NULL);
     TEST_ASSERT(strstr(out, "\"output_tokens\":2") != NULL);
+    TEST_ASSERT(strstr(out, "\"output_tokens_details\":{\"reasoning_tokens\":1}") != NULL);
     TEST_ASSERT(strstr(out, "\"total_tokens\":12") != NULL);
 
     free(out);
@@ -17967,6 +18714,57 @@ static void test_openai_glm_tool_stream_suppresses_raw_tool_call(void) {
     request_free(&r);
     close(sv[0]);
     close(sv[1]);
+}
+
+static void openai_buffered_tool_case(bool buffer, char **out_text, bool *retry_ok) {
+    int sv[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    r.api = API_OPENAI;
+    r.stream = true;
+    r.think_mode = DS4_THINK_NONE;
+    r.has_tools = true;
+    openai_stream st;
+    openai_stream_start(&r, &st);
+    const char *raw =
+        "Before.\n\n"
+        DS4_TOOL_CALLS_START "\n"
+        DS4_INVOKE_START " name=\"bash\">\n"
+        DS4_PARAM_START " name=\"command\" string=\"true\">pwd" DS4_PARAM_END "\n"
+        DS4_INVOKE_END "\n";
+    st.buffer_tools = buffer;
+    TEST_ASSERT(openai_sse_stream_update(sv[0], NULL, &r, "chatcmpl_buf", &st,
+                                         raw, strlen(raw), false));
+    *retry_ok = openai_stream_retry_ok(true, &st);
+    if (buffer) {
+        openai_stream_restart(&r, &st);
+        TEST_ASSERT(st.emit_pos == 0 && st.mode == OPENAI_STREAM_TEXT &&
+                    st.sent_content && st.buffer_tools);
+    }
+    shutdown(sv[0], SHUT_WR);
+    *out_text = read_socket_text(sv[1]);
+    openai_stream_free(&st);
+    request_free(&r);
+    close(sv[0]);
+    close(sv[1]);
+}
+
+/* W9: with --stream-tool-buffer no tool delta leaves before the block parses,
+ * so an invalid call can be retried; the default keeps live tool arguments. */
+static void test_openai_stream_tool_buffer_allows_retry(void) {
+    char *out = NULL;
+    bool retry_ok = false;
+    openai_buffered_tool_case(true, &out, &retry_ok);
+    TEST_ASSERT(strstr(out, "\"content\":\"Before.\"") != NULL);
+    TEST_ASSERT(strstr(out, "\"tool_calls\"") == NULL);
+    TEST_ASSERT(strstr(out, "<") == NULL);
+    TEST_ASSERT(retry_ok);
+    free(out);
+    openai_buffered_tool_case(false, &out, &retry_ok);
+    TEST_ASSERT(strstr(out, "\"tool_calls\"") != NULL);
+    TEST_ASSERT(!retry_ok);
+    free(out);
 }
 
 static void test_openai_tool_stream_waits_for_incomplete_tool_tags(void) {
@@ -21430,6 +22228,28 @@ static void test_waiting_job_cancels_on_client_close(void) {
     test_cancel_server_destroy(&s);
 }
 
+static void test_enqueue_rejects_when_queue_full(void) {
+    server s;
+    job a, b;
+    test_cancel_server_init(&s);
+    test_cancel_job_init(&a);
+    test_cancel_job_init(&b);
+    s.max_queue_depth = 1;
+    TEST_ASSERT(enqueue(&s, &a) == ENQUEUE_OK);
+    TEST_ASSERT(enqueue(&s, &b) == ENQUEUE_FULL);
+    TEST_ASSERT(s.stats.queue_rejected == 1);
+    TEST_ASSERT(s.head == &a && s.tail == &a);
+    s.max_queue_depth = 0;
+    TEST_ASSERT(enqueue(&s, &b) == ENQUEUE_OK);
+    TEST_ASSERT(s.tail == &b);
+    s.stopping = true;
+    TEST_ASSERT(enqueue(&s, &b) == ENQUEUE_STOPPING);
+    s.head = s.tail = NULL;
+    test_cancel_job_destroy(&b);
+    test_cancel_job_destroy(&a);
+    test_cancel_server_destroy(&s);
+}
+
 static void test_cancel_unlinks_queued_jobs(void) {
     server s;
     job head, middle, tail;
@@ -21460,6 +22280,7 @@ static void test_cancel_unlinks_queued_jobs(void) {
     TEST_ASSERT(tail.done);
     TEST_ASSERT(s.head == NULL);
     TEST_ASSERT(s.tail == NULL);
+    TEST_ASSERT(s.stats.queue_dropped_disconnected == 3);
 
     test_cancel_job_destroy(&tail);
     test_cancel_job_destroy(&middle);
@@ -21746,6 +22567,17 @@ static void test_kv_cache_continued_uses_aligned_frontiers(void) {
     kc.continued_last_store_tokens = 10240;
     TEST_ASSERT(kv_cache_continued_store_target(&kc, 18432) == 0);
     TEST_ASSERT(kv_cache_continued_store_target(&kc, 20480) == 20480);
+
+    /* V4.1 prefill reports 32768-token chunks, which never land on a 10240
+     * multiple before 163840; crossing a frontier must still store. */
+    kc.continued_last_store_tokens = 0;
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 32768) == 32768);
+    kc.continued_last_store_tokens = 32768;
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 40959) == 0);
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 65536) == 65536);
+    kc.continued_last_store_tokens = 162942;
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 163071) == 0);
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 172775) == 172775);
 
     kc.opt.boundary_align_tokens = 0;
     kc.continued_last_store_tokens = 20480;
@@ -23080,6 +23912,161 @@ static void test_deepseek41_live_result_order(void) {
     pthread_mutex_destroy(&s.tool_mu);
 }
 
+/* Synthetic /stats JSON: two recent requests + totals; asserts new keys and
+ * that decode tok/s == decode_tokens / decode_ns * 1e9 for the newest row. */
+static void test_stats_json_recent_and_totals(void) {
+    server s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_mutex_init(&s.kv_mu, NULL);
+    pthread_mutex_init(&s.inference_mu, NULL);
+    s.started_at = now_sec() - 10.0;
+    s.model_path = "/tmp/test-qwen.gguf";
+    s.ctx_size = 262144;
+    s.slot_count = 0;
+    s.stats.requests = 2;
+    s.stats.queue_dropped_disconnected = 4;
+    s.stats.queue_rejected = 6;
+    snprintf(s.stats.last_kv_store_error, sizeof(s.stats.last_kv_store_error),
+             "session has no valid checkpoint to stage");
+    s.stats.prompt_tokens = 300;
+    s.stats.cached_tokens = 100;
+    s.stats.generated_tokens = 50;
+    s.stats.prefill_fresh_tokens = 200;
+    s.stats.prefill_compute_ns = 400000000ull;
+    s.stats.prompt_total_ns = 500000000ull;
+    s.stats.decode_tokens = 50;
+    s.stats.decode_ns = 1000000000ull; /* 50 tok / 1s => 50 tok/s */
+    s.stats.first_token_ns = 20000000ull;
+    s.stats.checkpoint_saves = 1;
+    s.stats.checkpoint_save_ns = 3000000ull;
+    s.stats.checkpoint_save_bytes = 4096;
+    s.stats.checkpoint_restores = 1;
+    s.stats.checkpoint_restore_ns = 5000000ull;
+    s.stats.cache_recoveries = 1;
+    s.stats.replayed_tokens = 26413;
+    s.stats.replay_ns = 109350000000ull;
+    s.stats.last_prefill_tps = 500.0;
+    s.stats.last_decode_tps = 50.0;
+    s.stats.cache_hits = 1;
+    s.stats.cache_cold = 1;
+
+    server_req_record a = {0}, b = {0};
+    a.seq = 2;
+    a.at_s = 9.0;
+    a.kind = "chat";
+    a.pos = 100;
+    a.prompt_tokens = 200;
+    a.cached_tokens = 100;
+    a.lookup_ns = 1000000ull;
+    a.prefill_ns = 200000000ull;
+    a.prompt_ns = 250000000ull;
+    a.first_token_ns = 10000000ull;
+    a.decode_tokens = 30;
+    a.decode_ns = 500000000ull; /* 60 tok/s */
+    a.mtp_cycles = 20;
+    a.mtp_committed = 12;
+    snprintf(a.source, sizeof(a.source), "%s", "memory-token");
+    snprintf(a.finish, sizeof(a.finish), "%s", "stop");
+    a.frontier_loss_tokens = 26443;
+    a.replayed_tokens = 26413;
+    a.replay_ns = 109350000000ull;
+
+    b.seq = 1;
+    b.at_s = 5.0;
+    b.kind = "chat";
+    b.pos = 0;
+    b.prompt_tokens = 100;
+    b.cached_tokens = 0;
+    b.prefill_ns = 200000000ull;
+    b.prompt_ns = 250000000ull;
+    b.first_token_ns = 10000000ull;
+    b.decode_tokens = 20;
+    b.decode_ns = 500000000ull; /* 40 tok/s */
+    b.mtp_cycles = 10;
+    b.mtp_committed = 5;
+    snprintf(b.source, sizeof(b.source), "%s", "none");
+    snprintf(b.finish, sizeof(b.finish), "%s", "length");
+
+    s.recent[0] = a;
+    s.recent[1] = b;
+    s.recent_len = 2;
+    s.recent_seq = 2;
+
+    buf out = {0};
+    format_stats_json(&s, &out);
+    TEST_ASSERT(out.ptr != NULL);
+    const char *json = out.ptr;
+    TEST_ASSERT(strstr(json, "\"metal_allocated_mb\"") != NULL);
+    TEST_ASSERT(strstr(json, "\"metal_working_set_mb\"") != NULL);
+    TEST_ASSERT(strstr(json, "\"swap_used_mb\"") != NULL);
+    TEST_ASSERT(strstr(json, "\"pressure\"") != NULL);
+    TEST_ASSERT(strstr(json, "\"thermal\"") != NULL);
+    TEST_ASSERT(strstr(json, "\"tensor_route\"") != NULL);
+    TEST_ASSERT(strstr(json, "\"footprint_mb\"") != NULL);
+    TEST_ASSERT(strstr(json, "\"peak_footprint_mb\"") != NULL);
+    TEST_ASSERT(strstr(json, "\"cpu_user_ns\"") != NULL);
+    TEST_ASSERT(strstr(json, "\"cpu_sys_ns\"") != NULL);
+    TEST_ASSERT(strstr(json, "\"prefill_fresh_tokens\":200") != NULL);
+    TEST_ASSERT(strstr(json, "\"prefill_compute_ns\":400000000") != NULL);
+    TEST_ASSERT(strstr(json, "\"prompt_total_ns\":500000000") != NULL);
+    TEST_ASSERT(strstr(json, "\"decode_tokens\":50") != NULL);
+    TEST_ASSERT(strstr(json, "\"decode_ns\":1000000000") != NULL);
+    TEST_ASSERT(strstr(json, "\"first_token_ns\":20000000") != NULL);
+    TEST_ASSERT(strstr(json, "\"checkpoint_saves\":1") != NULL);
+    TEST_ASSERT(strstr(json, "\"checkpoint_save_ns\":3000000") != NULL);
+    TEST_ASSERT(strstr(json, "\"checkpoint_save_bytes\":4096") != NULL);
+    TEST_ASSERT(strstr(json, "\"checkpoint_restores\":1") != NULL);
+    TEST_ASSERT(strstr(json, "\"checkpoint_restore_ns\":5000000") != NULL);
+    TEST_ASSERT(strstr(json, "\"cache_recoveries\":1") != NULL);
+    TEST_ASSERT(strstr(json, "\"kv_store_attempts\":") != NULL);
+    TEST_ASSERT(strstr(json, "\"kv_store_failures\":") != NULL);
+    TEST_ASSERT(strstr(json, "\"last_kv_store_error\":") != NULL);
+    TEST_ASSERT(strstr(json, "\"replayed_tokens\":26413") != NULL);
+    TEST_ASSERT(strstr(json, "\"replay_ns\":109350000000") != NULL);
+    TEST_ASSERT(strstr(json, "\"frontier_loss_tokens\":26443") != NULL);
+    TEST_ASSERT(strstr(json, "\"mtp\":") != NULL);
+    TEST_ASSERT(strstr(json, "\"ple\":") != NULL);
+    TEST_ASSERT(strstr(json, "\"recent\":[") != NULL);
+    TEST_ASSERT(strstr(json, "\"mtp_cycles\":20") != NULL);
+    TEST_ASSERT(strstr(json, "\"mtp_committed\":12") != NULL);
+    TEST_ASSERT(strstr(json, "\"source\":\"memory-token\"") != NULL);
+    TEST_ASSERT(strstr(json, "\"fresh_tokens\":100") != NULL);
+    /* Newest request: 30 tokens / 0.5s = 60 tok/s. */
+    {
+        const char *p = strstr(json, "\"decode_tokens\":30");
+        TEST_ASSERT(p != NULL);
+        const char *dns = strstr(p, "\"decode_ns\":500000000");
+        TEST_ASSERT(dns != NULL);
+        const double tok_s = 30.0 / (500000000.0 / 1e9);
+        TEST_ASSERT(tok_s > 59.9 && tok_s < 60.1);
+    }
+    /* Session totals: 50 tokens / 1s = 50 tok/s. */
+    {
+        const double tok_s = (double)s.stats.decode_tokens /
+                             ((double)s.stats.decode_ns / 1e9);
+        TEST_ASSERT(tok_s > 49.9 && tok_s < 50.1);
+    }
+    /* Existing monitor keys must remain. */
+    TEST_ASSERT(strstr(json, "\"requests\":2") != NULL);
+    TEST_ASSERT(strstr(json, "\"queue_dropped_disconnected\":4") != NULL);
+    TEST_ASSERT(strstr(json, "\"queue_rejected\":6") != NULL);
+    TEST_ASSERT(strstr(json, "\"last_kv_store_error\":\"session has no valid checkpoint to stage\"") != NULL);
+    TEST_ASSERT(strstr(json, "\"rss_mb\"") != NULL);
+    TEST_ASSERT(strstr(json, "\"last_prefill_tps\"") != NULL);
+    TEST_ASSERT(strstr(json, "\"last_decode_tps\"") != NULL);
+    TEST_ASSERT(strstr(json, "\"cache\":{\"hits\":1,\"cold\":1}") != NULL);
+    TEST_ASSERT(strstr(json, "\"kv_disk\"") != NULL);
+    TEST_ASSERT(strstr(json, "\"queue_depth\"") != NULL);
+    TEST_ASSERT(strstr(json, "\"clients\"") != NULL);
+    TEST_ASSERT(strstr(json, "\"live_tokens\"") != NULL);
+    TEST_ASSERT(strstr(json, "\"busy\"") != NULL);
+    buf_free(&out);
+    pthread_mutex_destroy(&s.mu);
+    pthread_mutex_destroy(&s.kv_mu);
+    pthread_mutex_destroy(&s.inference_mu);
+}
+
 static void ds4_server_unit_tests_run(void) {
     test_deepseek41_server_stream();
     test_deepseek41_server_tools();
@@ -23089,6 +24076,7 @@ static void ds4_server_unit_tests_run(void) {
     test_anthropic_tool_image_output();
     test_responses_tool_image_output();
     test_server_image_embedding_cache();
+    test_stats_json_recent_and_totals();
     test_batched_prefill_round_robin();
     test_mixed_prefill_quantum_option();
     test_multimodal_prefill_resume_frontier();
@@ -23159,6 +24147,7 @@ static void ds4_server_unit_tests_run(void) {
     test_openai_tool_stream_sends_partial_arguments();
     test_openai_glm_tool_stream_suppresses_raw_tool_call();
     test_openai_tool_stream_waits_for_incomplete_tool_tags();
+    test_openai_stream_tool_buffer_allows_retry();
     test_openai_tool_stream_sends_partial_raw_arguments();
     test_openai_tool_stream_preserves_literal_entities();
     test_openai_tool_stream_holds_partial_utf8_arguments();
@@ -23226,6 +24215,7 @@ static void ds4_server_unit_tests_run(void) {
     test_cancelled_progress_callback_is_inert();
     test_waiting_job_cancels_on_client_close();
     test_cancel_unlinks_queued_jobs();
+    test_enqueue_rejects_when_queue_full();
     test_cancel_detaches_assigned_job();
     test_cancel_running_job_keeps_worker_ownership();
     test_cancel_withdraws_only_pending_decode();

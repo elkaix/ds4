@@ -48,7 +48,7 @@ static int check_dispatch(void) {
                 if (remaining[i] == 16383 || remaining[i] == 32767) expected = remaining[i];
 #endif
 #if !defined(DS4_ROCM_BUILD)
-                if (remaining[i] > 2048 && remaining[i] < 8192 && remaining[i] % 2048 >= 256)
+                if (remaining[i] > 2048 && remaining[i] <= g.carry_cap && remaining[i] % 2048 >= 32)
                     expected = remaining[i];
 #endif
                 if (ds41_prefill_count(&g, remaining[i]) != expected)
@@ -122,11 +122,16 @@ static int check_dispatch(void) {
     for (size_t i = 0; i < sizeof(remaining) / sizeof(*remaining); i++) {
         uint32_t expected = cold[i], small = 0;
 #ifdef __APPLE__
+        const uint32_t tp_min = 32u;
         if (remaining[i] >= 32 && remaining[i] < 256) expected = remaining[i];
 #else
+        const uint32_t tp_min = 256u;
         if (remaining[i] >= 2 && remaining[i] < 256)
             small = remaining[i] < 8 ? remaining[i] : 8;
 #endif
+        if (remaining[i] >= 3072 && remaining[i] < 8192 &&
+            (remaining[i] % 2048 == 0 || remaining[i] % 2048 >= tp_min))
+            expected = remaining[i];
         CHECK(ds41_prefill_count(&g, remaining[i]) == expected);
         CHECK(ds41_short_prefill_count(&g, &weights, remaining[i]) == small);
     }
@@ -145,9 +150,13 @@ static int check_dispatch(void) {
     g.tp_world = 1;
     CHECK(ds41_prefill_count(&g, 7) == 1);
     CHECK(ds41_prefill_count(&g, 8) == 8);
-    for (size_t i = 0; i < sizeof(remaining) / sizeof(*remaining); i++)
-        CHECK(ds41_prefill_count(&g, remaining[i]) ==
-            (remaining[i] >= 8 && remaining[i] < 256 ? remaining[i] : cold[i]));
+    for (size_t i = 0; i < sizeof(remaining) / sizeof(*remaining); i++) {
+        uint32_t expected = remaining[i] >= 8 && remaining[i] < 256 ? remaining[i] : cold[i];
+        if (remaining[i] >= 3072 && remaining[i] < 8192 &&
+            (remaining[i] % 2048 == 0 || remaining[i] % 2048 >= 8))
+            expected = remaining[i];
+        CHECK(ds41_prefill_count(&g, remaining[i]) == expected);
+    }
     ds4_imatrix_collector imatrix = {0};
     g.imatrix = &imatrix;
     CHECK(ds41_prefill_count(&g, 65536) == 1);
@@ -413,7 +422,10 @@ static int check_mixed(const char *model, const char *prompt_path,
                 .current = frontier, .target = tokens.len, .begin = now_sec()};
             ds4_session_set_progress(mixed, progress_note, &cancelled);
             ds4_session_set_cancel(mixed, cancel_after_display, &cancelled);
+            /* Cover the immediate stop; the default drains to a valid prefix. */
+            CHECK(setenv("DS4_V41_DISABLE_CANCEL_FLUSH", "1", 1) == 0);
             CHECK(ds4_session_sync(mixed, &tokens, err, sizeof(err)) == DS4_SESSION_SYNC_INTERRUPTED);
+            CHECK(unsetenv("DS4_V41_DISABLE_CANCEL_FLUSH") == 0);
             CHECK(cancelled.partial_checked && !mixed->checkpoint_valid);
             /* TP invalidates both ranks and resets to an empty valid graph;
              * the local path leaves its unfinished graph explicitly invalid. */

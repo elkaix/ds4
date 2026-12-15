@@ -52,6 +52,7 @@
 #include "ds4_image.h"
 #include "ds4_engram.h"
 #include "ds4_tp.h"
+#include "ds4_lookup.h"
 #if !defined(DS4_NO_GPU)
 #define DS4_HAS_DEEPSEEK41_GPU 1
 #endif
@@ -1035,6 +1036,7 @@ typedef struct {
 
 static ds4_qwen4_ple_hash g_ds4_qwen4_ple;
 
+
 static bool ds4_model_is_glm53(void) {
     return DS4_MODEL_VARIANT == DS4_VARIANT_GLM53;
 }
@@ -1732,6 +1734,7 @@ static int ds4_expert_hotlist_sort_cmp(const void *a, const void *b) {
 
 #include "ds4_streaming_hotlist.inc"
 #include "ds4_streaming_hotlist_glm52.inc"
+#include "ds4_streaming_hotlist_v41.inc"
 
 static void ds4_json_write_string(FILE *fp, const char *s) {
     fputc('"', fp);
@@ -3569,7 +3572,10 @@ static bool support_model_checkpoint_compatible(const ds4_model *m) {
     ds4_str family = {0}, arch = {0};
     const bool has_family = model_get_string(m, "dspark.target_architecture", &family);
     const bool has_arch = model_get_string(m, "general.architecture", &arch);
-    const bool v41 = has_family && ds4_streq(family, "deepseek41") &&
+    /* Newer V4.1 drafters carry only general.architecture =
+     * "deepseek41-dspark" without dspark.target_architecture; the arch string
+     * alone is unambiguous. */
+    const bool v41 = (!has_family || ds4_streq(family, "deepseek41")) &&
                      has_arch && ds4_streq(arch, "deepseek41-dspark");
     if ((DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41) != v41 ||
         (has_family && !v41 && !ds4_streq(family, "deepseek4")) ||
@@ -9173,10 +9179,26 @@ static void dspark_weights_bind_optional(
             dspark_bind_tensor(dw, m, final_stage, "hc_head_fn.weight", !dw->v41);
         sw->hc_head_scale =
             dspark_bind_tensor(dw, m, final_stage, "hc_head_scale.weight", !dw->v41);
+        /* Both published V4.1 sidecar naming conventions are accepted: the
+         * converter emits markov_w1/markov_w2; early published artifacts
+         * name the same tensors embed/head. The canonical names win when
+         * present, so a file mixing both stays deterministic. */
+        const char *markov_w1_name = "markov_head.markov_w1.weight";
+        const char *markov_w2_name = "markov_head.markov_w2.weight";
+        if (dw->v41 &&
+            !tensor_by_mtp_stage_suffix(m, final_stage, markov_w1_name) &&
+            tensor_by_mtp_stage_suffix(m, final_stage, "markov_head.embed.weight")) {
+            markov_w1_name = "markov_head.embed.weight";
+        }
+        if (dw->v41 &&
+            !tensor_by_mtp_stage_suffix(m, final_stage, markov_w2_name) &&
+            tensor_by_mtp_stage_suffix(m, final_stage, "markov_head.head.weight")) {
+            markov_w2_name = "markov_head.head.weight";
+        }
         sw->markov_w1 =
-            dspark_bind_tensor(dw, m, final_stage, "markov_head.markov_w1.weight", true);
+            dspark_bind_tensor(dw, m, final_stage, markov_w1_name, true);
         sw->markov_w2 =
-            dspark_bind_tensor(dw, m, final_stage, "markov_head.markov_w2.weight", true);
+            dspark_bind_tensor(dw, m, final_stage, markov_w2_name, true);
         sw->confidence_proj =
             dspark_bind_tensor(dw, m, final_stage, "confidence_head.proj.weight", true);
     }
@@ -21545,7 +21567,8 @@ static bool metal_graph_stream_prefill_layer_pagein_start(
         metal_graph_stream_prefill_layer_pagein_threads();
     ds4_model_map_span_vec spans = {0};
     if (model->non_routed_weights_locked && pread_only && !decode_only &&
-        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
+        (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA ||
+         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41)) {
         /* The engine has already wired the static tensors of every layer.
          * Only the routed matrices can incur a page fault during this sweep. */
         const ds4_layer_weights *l = &weights->layer[il];
@@ -23252,6 +23275,9 @@ static bool metal_graph_streaming_expert_hotlist_load_default(
     } else if (g_ds4_shape.variant == DS4_VARIANT_GLM52) {
         hotlist = ds4_default_streaming_hotlist_glm52;
         hotlist_count = ds4_default_streaming_hotlist_glm52_count;
+    } else if (g_ds4_shape.variant == DS4_VARIANT_FLASH41) {
+        hotlist = ds4_default_streaming_hotlist_v41;
+        hotlist_count = ds4_default_streaming_hotlist_v41_count;
     } else {
         *loaded_out = 0;
         return true;
@@ -30039,6 +30065,229 @@ bool ds4_test_dspark_cache_window_crop(void) {
     }
     return true;
 }
+
+/* Loader-level controls for the published V4.1 sidecar naming conventions.
+ * Builds an in-memory ds4_model (directory + metadata only; the binder,
+ * summary and family check never dereference tensor payload bytes) and
+ * drives the real summary/family/binder path under the real V4.1 shape. */
+static uint8_t ds4_sidecar_map[64 * 1024];
+static ds4_tensor ds4_sidecar_tensors[96];
+static ds4_kv ds4_sidecar_kv[12];
+static uint64_t ds4_sidecar_map_len;
+
+static uint64_t ds4_sidecar_put(const void *data, uint64_t n) {
+    uint64_t at = ds4_sidecar_map_len;
+    memcpy(ds4_sidecar_map + at, data, n);
+    ds4_sidecar_map_len = at + n;
+    return at;
+}
+
+static void ds4_sidecar_meta_str(uint32_t *nkv, const char *k, const char *v) {
+    ds4_kv *kv = &ds4_sidecar_kv[(*nkv)++];
+    kv->key.ptr = k;
+    kv->key.len = strlen(k);
+    kv->type = 8; /* GGUF string */
+    uint8_t buf[8];
+    uint64_t len = strlen(v);
+    memcpy(buf, &len, 8);
+    uint64_t at = ds4_sidecar_put(buf, 8);
+    ds4_sidecar_put(v, len);
+    kv->value_pos = at;
+}
+
+static void ds4_sidecar_meta_u32(uint32_t *nkv, const char *k, uint32_t v) {
+    ds4_kv *kv = &ds4_sidecar_kv[(*nkv)++];
+    kv->key.ptr = k;
+    kv->key.len = strlen(k);
+    kv->type = 4;
+    kv->value_pos = ds4_sidecar_put(&v, 4);
+}
+
+static void ds4_sidecar_meta_u32x3(uint32_t *nkv, const char *k, uint32_t a, uint32_t b, uint32_t c) {
+    ds4_kv *kv = &ds4_sidecar_kv[(*nkv)++];
+    kv->key.ptr = k;
+    kv->key.len = strlen(k);
+    kv->type = 9; /* array */
+    uint8_t buf[12];
+    uint32_t subtype = 4;
+    uint64_t count = 3;
+    memcpy(buf, &subtype, 4);
+    uint64_t at = ds4_sidecar_put(buf, 4);
+    memcpy(buf, &count, 8);
+    ds4_sidecar_put(buf, 8);
+    ds4_sidecar_put(&a, 4); ds4_sidecar_put(&b, 4); ds4_sidecar_put(&c, 4);
+    kv->value_pos = at;
+}
+
+static void ds4_sidecar_tensor(uint32_t *nt, const char *name, uint32_t type,
+                               uint32_t ndim, const uint64_t *dim) {
+    ds4_tensor *t = &ds4_sidecar_tensors[(*nt)++];
+    memset(t, 0, sizeof(*t));
+    t->name.ptr = name;
+    t->name.len = strlen(name);
+    t->type = type;
+    t->ndim = ndim;
+    uint64_t elements = 1;
+    for (uint32_t i = 0; i < ndim; i++) {
+        t->dim[i] = dim[i];
+        elements *= dim[i];
+    }
+    t->elements = elements;
+    t->bytes = elements * 4;
+}
+
+static void ds4_sidecar_block(uint32_t *nt, uint32_t stage) {
+    const uint64_t hc_dim = (uint64_t)DS4_N_EMBD * DS4_N_HC;
+    const uint64_t hc_mix = 2u * DS4_N_HC + (uint64_t)DS4_N_HC * DS4_N_HC;
+    const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+    const uint64_t out_low = (uint64_t)DS4_N_OUT_GROUP * DS4_N_LORA_O;
+    const uint64_t experts = 128; /* v41 dspark.n_routed_experts */
+    char name[160];
+#define SIDECAR_TENSOR(fmt, ty, ...) do { \
+        uint64_t d[] = {__VA_ARGS__}; \
+        snprintf(name, sizeof(name), fmt, stage); \
+        ds4_sidecar_tensor(nt, strdup(name), ty,\
+                           (uint32_t)(sizeof(d) / sizeof(d[0])), d); \
+    } while (0)
+    SIDECAR_TENSOR("mtp.%u.hc_attn_fn.weight", DS4_TENSOR_F16, hc_dim, hc_mix);
+    SIDECAR_TENSOR("mtp.%u.hc_attn_scale.weight", DS4_TENSOR_F32, 3);
+    SIDECAR_TENSOR("mtp.%u.hc_attn_base.weight", DS4_TENSOR_F32, hc_mix);
+    SIDECAR_TENSOR("mtp.%u.attn_norm.weight", DS4_TENSOR_F32, DS4_N_EMBD);
+    SIDECAR_TENSOR("mtp.%u.attn_q_a.weight", DS4_TENSOR_Q8_0, DS4_N_EMBD, DS4_N_LORA_Q);
+    SIDECAR_TENSOR("mtp.%u.attn_q_a_norm.weight", DS4_TENSOR_F32, DS4_N_LORA_Q);
+    SIDECAR_TENSOR("mtp.%u.attn_q_b.weight", DS4_TENSOR_Q8_0, DS4_N_LORA_Q, q_dim);
+    SIDECAR_TENSOR("mtp.%u.attn_kv.weight", DS4_TENSOR_Q8_0, DS4_N_EMBD, DS4_N_HEAD_DIM);
+    SIDECAR_TENSOR("mtp.%u.attn_kv_a_norm.weight", DS4_TENSOR_F32, DS4_N_HEAD_DIM);
+    SIDECAR_TENSOR("mtp.%u.attn_sinks.weight", DS4_TENSOR_F32, DS4_N_HEAD);
+    SIDECAR_TENSOR("mtp.%u.attn_output_a.weight", DS4_TENSOR_Q8_0,
+                   (uint64_t)DS4_N_HEAD_DIM * (DS4_N_HEAD / DS4_N_OUT_GROUP), out_low);
+    SIDECAR_TENSOR("mtp.%u.attn_output_b.weight", DS4_TENSOR_Q8_0, out_low, DS4_N_EMBD);
+    SIDECAR_TENSOR("mtp.%u.hc_ffn_fn.weight", DS4_TENSOR_F16, hc_dim, hc_mix);
+    SIDECAR_TENSOR("mtp.%u.hc_ffn_scale.weight", DS4_TENSOR_F32, 3);
+    SIDECAR_TENSOR("mtp.%u.hc_ffn_base.weight", DS4_TENSOR_F32, hc_mix);
+    SIDECAR_TENSOR("mtp.%u.ffn_norm.weight", DS4_TENSOR_F32, DS4_N_EMBD);
+    SIDECAR_TENSOR("mtp.%u.ffn_gate_inp.weight", DS4_TENSOR_F32, DS4_N_EMBD, experts);
+    SIDECAR_TENSOR("mtp.%u.exp_probs_b.bias", DS4_TENSOR_F32, experts);
+    /* Present in the published artifact; the binder does not require it and
+     * must tolerate the extra directory entry. */
+    SIDECAR_TENSOR("mtp.%u.exp_probs_b_vl.bias", DS4_TENSOR_F32, experts);
+    /* Routed experts must use a routed quant type and share it. */
+    {
+        uint64_t d3[3] = {DS4_N_EMBD, DS4_N_FF_EXP, experts};
+        snprintf(name, sizeof(name), "mtp.%u.ffn_gate_exps.weight", stage);
+        ds4_sidecar_tensor(nt, strdup(name), DS4_TENSOR_MXFP4, 3, d3);
+        snprintf(name, sizeof(name), "mtp.%u.ffn_up_exps.weight", stage);
+        ds4_sidecar_tensor(nt, strdup(name), DS4_TENSOR_MXFP4, 3, d3);
+        d3[0] = DS4_N_FF_EXP; d3[1] = DS4_N_EMBD;
+        snprintf(name, sizeof(name), "mtp.%u.ffn_down_exps.weight", stage);
+        ds4_sidecar_tensor(nt, strdup(name), DS4_TENSOR_MXFP4, 3, d3);
+    }
+    SIDECAR_TENSOR("mtp.%u.ffn_gate_shexp.weight", DS4_TENSOR_Q8_0, DS4_N_EMBD, DS4_N_FF_EXP);
+    SIDECAR_TENSOR("mtp.%u.ffn_up_shexp.weight", DS4_TENSOR_Q8_0, DS4_N_EMBD, DS4_N_FF_EXP);
+    SIDECAR_TENSOR("mtp.%u.ffn_down_shexp.weight", DS4_TENSOR_Q8_0, DS4_N_FF_EXP, DS4_N_EMBD);
+#undef SIDECAR_TENSOR
+}
+
+/* mode: 0 canonical markov_w1/w2, 1 published embed/head alternates,
+ * 2 no markov tensors (refuse), 3 no dspark.target_architecture key,
+ * 4 the ACTUAL artifact combination (no family key + alternates + real
+ * types + real noise id, 81-tensor directory), 5 alternates with wrong
+ * dimensions (refuse), 6 both variants present with wrong-dimension
+ * alternates (canonical must win). */
+static void ds4_test_dspark_sidecar_model(ds4_model *m, int mode) {
+    uint32_t nkv = 0, nt = 0;
+    ds4_sidecar_map_len = 0;
+    ds4_sidecar_meta_str(&nkv, "general.architecture", "deepseek41-dspark");
+    if (mode != 3 && mode != 4) ds4_sidecar_meta_str(&nkv, "dspark.target_architecture", "deepseek41");
+    ds4_sidecar_meta_u32(&nkv, "dspark.block_size", 5);
+    ds4_sidecar_meta_u32(&nkv, "dspark.markov_rank", 256);
+    ds4_sidecar_meta_u32(&nkv, "dspark.noise_token_id", 128799); /* artifact value */
+    ds4_sidecar_meta_u32(&nkv, "dspark.n_routed_experts", 128);
+    ds4_sidecar_meta_u32(&nkv, "dspark.num_experts_per_tok", 3);
+    ds4_sidecar_meta_u32x3(&nkv, "dspark.target_layer_ids", 37, 38, 39);
+    for (uint32_t stage = 0; stage < 3; stage++) ds4_sidecar_block(&nt, stage);
+    uint64_t d[2];
+    d[0] = 3u * DS4_N_EMBD; d[1] = DS4_N_EMBD;
+    ds4_sidecar_tensor(&nt, "mtp.0.main_proj.weight", DS4_TENSOR_Q8_0, 2, d);
+    d[0] = DS4_N_EMBD;
+    ds4_sidecar_tensor(&nt, "mtp.0.main_norm.weight", DS4_TENSOR_F32, 1, d);
+    ds4_sidecar_tensor(&nt, "mtp.2.norm.weight", DS4_TENSOR_F32, 1, d);
+    if (mode != 2) {
+        const bool aliases = mode == 1 || mode == 4 || mode == 5 || mode == 6;
+        d[0] = 256; d[1] = DS4_N_VOCAB;
+        if (!aliases || mode == 6) {
+            ds4_sidecar_tensor(&nt, "mtp.2.markov_head.markov_w1.weight",
+                               DS4_TENSOR_F16, 2, d);
+            ds4_sidecar_tensor(&nt, "mtp.2.markov_head.markov_w2.weight",
+                               DS4_TENSOR_F16, 2, d);
+        }
+        if (aliases) {
+            /* Mode 5 carries wrong alternate dimensions and must refuse;
+             * mode 6 carries wrong-dimension alternates BESIDE correct
+             * canonical tensors and must bind the canonical pair. */
+            uint64_t ad[2] = {256, DS4_N_VOCAB};
+            if (mode == 5 || mode == 6) ad[0] = 255;
+            ds4_sidecar_tensor(&nt, "mtp.2.markov_head.embed.weight",
+                               DS4_TENSOR_F16, 2, ad);
+            ds4_sidecar_tensor(&nt, "mtp.2.markov_head.head.weight",
+                               DS4_TENSOR_F16, 2, ad);
+        }
+    }
+    d[0] = (uint64_t)DS4_N_EMBD + 256; d[1] = 1;
+    ds4_sidecar_tensor(&nt, "mtp.2.confidence_head.proj.weight", DS4_TENSOR_F32, 2, d);
+    memset(m, 0, sizeof(*m));
+    m->map = ds4_sidecar_map;
+    m->size = ds4_sidecar_map_len;
+    m->n_kv = nkv;
+    m->n_tensors = nt;
+    m->kv = ds4_sidecar_kv;
+    m->tensors = ds4_sidecar_tensors;
+}
+
+static int ds4_test_dspark_sidecar_defects(int mode, bool *family_ok,
+                                          uint64_t *n_tensors) {
+    ds4_model m;
+    ds4_test_dspark_sidecar_model(&m, mode);
+    if (n_tensors) *n_tensors = m.n_tensors;
+    ds4_dspark_summary s = model_dspark_summary(&m);
+    bool compat = support_model_checkpoint_compatible(&m);
+    if (family_ok) *family_ok = compat;
+    if (!compat) return -1;
+    ds4_dspark_weights dw;
+    dspark_weights_bind_optional(&dw, &m, &s);
+    return (int)dw.missing_tensors + (int)dw.invalid_tensors +
+           (int)dw.metadata_errors + (dw.v41 ? 0 : 100);
+}
+
+bool ds4_test_dspark_v41_sidecar_naming(void) {
+    const ds4_shape saved = g_ds4_shape;
+    bool family_ok = false;
+    uint64_t actual_tensors = 0;
+    g_ds4_shape = DS4_SHAPE_FLASH41;
+    bool ok =
+        /* Canonical converter naming binds cleanly. */
+        ds4_test_dspark_sidecar_defects(0, &family_ok, NULL) == 0 && family_ok &&
+        /* Published embed/head alternates bind cleanly with this patch. */
+        ds4_test_dspark_sidecar_defects(1, &family_ok, NULL) == 0 && family_ok &&
+        /* Missing markov tensors refuse (missing_tensors > 0). */
+        ds4_test_dspark_sidecar_defects(2, &family_ok, NULL) > 0 && family_ok &&
+        /* Missing family key accepted by this branch (#1299). */
+        ds4_test_dspark_sidecar_defects(3, &family_ok, NULL) == 0 && family_ok &&
+        /* The ACTUAL artifact combination binds cleanly: no family key,
+         * alternate names, real types, real noise id, and exactly the
+         * published 81-tensor directory. */
+        ds4_test_dspark_sidecar_defects(4, &family_ok, &actual_tensors) == 0 &&
+        family_ok && actual_tensors == 81 &&
+        /* Wrong alternate dimensions refuse (invalid_tensors > 0). */
+        ds4_test_dspark_sidecar_defects(5, &family_ok, NULL) > 0 && family_ok &&
+        /* Both variants present with wrong-dimension alternates: the
+         * canonical pair must be chosen (binding the alternates would
+         * trip invalid_tensors). */
+        ds4_test_dspark_sidecar_defects(6, &family_ok, NULL) == 0 && family_ok;
+    g_ds4_shape = saved;
+    return ok;
+}
+
 
 static void metal_graph_dspark_capture_begin(ds4_gpu_graph *g) {
     metal_graph_dspark_capture_row_invalidate(g);
@@ -41220,7 +41469,7 @@ bool ds4_tokens_starts_with(const ds4_tokens *tokens, const ds4_tokens *prefix) 
     X(norm, DS4_N_EMBD) X(route_logits, DS4_N_EXPERT) \
     X(route_probs, DS4_N_EXPERT) X(route_weights, DS4_N_EXPERT_USED) \
     X(mid, DS4_N_EXPERT_USED * DS4_N_FF_EXP) \
-    X(block_mask, (g->ctx + 7u) / 8u) \
+    X(block_mask, ds41_candidate_mask_words((g->ctx + 7u) / 8u, g->packed_candidate_mask)) \
     X(engram_rows, DS4_ENGRAM_COLS * DS4_ENGRAM_DIM)
 #define DS41_PREFILL_ALIASES(X) \
     X(engram_kv, (DS4_N_HC + 1u) * DS4_N_EMBD) \
@@ -41255,11 +41504,23 @@ static uint32_t ds41_carry_words(uint32_t width, uint32_t format, bool compact) 
     return format == DS4_V41_CARRY_BF16 ? (width + 1u) / 2u : (width + 31u) / 32u;
 }
 
+static bool ds41_pack_candidate_mask(void) {
+#ifdef __APPLE__
+    return !getenv("DS4_METAL_DISABLE_V41_PACKED_CANDIDATE_MASK");
+#else
+    return false;
+#endif
+}
+
+static uint32_t ds41_candidate_mask_words(uint32_t blocks, bool packed) {
+    return ds41_carry_words(blocks, DS4_V41_CARRY_MASK, packed);
+}
+
 static uint32_t ds41_carry_cap(uint32_t ctx) {
     const bool compact = !getenv("DS4_METAL_DISABLE_V41_COMPACT_CARRY");
     const uint64_t row_bytes = ((uint64_t)ds41_carry_words(DS4_N_HC * DS4_N_EMBD,
         DS4_V41_CARRY_BF16, compact) + DS4_N_HC + 24u + DS4_N_INDEXER_TOP_K +
-        ds41_carry_words((ctx + 7u) / 8u, DS4_V41_CARRY_MASK, compact)) * sizeof(float);
+        ds41_candidate_mask_words((ctx + 7u) / 8u, compact || ds41_pack_candidate_mask())) * sizeof(float);
     uint64_t cap = (UINT64_C(3) << 30) / row_bytes;
     if (cap > 32768u) cap = 32768u;
     if (cap > ctx) cap = ctx;
@@ -41288,7 +41549,7 @@ static uint32_t ds41_carry_cap(uint32_t ctx) {
     X(selected_kv, DS4_N_INDEXER_TOP_K * DS4_N_HEAD_DIM) \
     X(block_scores, DS41_INDEX_BATCH * ((g->ctx + 7u) / 8u)) \
     X(block_selected, DS41_INDEX_BATCH * 2048u) \
-    X(block_mask, (g->ctx + 7u) / 8u) X(block_list, 2048u) \
+    X(block_mask, ds41_candidate_mask_words((g->ctx + 7u) / 8u, g->packed_candidate_mask)) X(block_list, 2048u) \
     X(heads, DS4_N_HEAD * DS4_N_HEAD_DIM) X(low, DS4_N_OUT_GROUP * DS4_N_LORA_O) \
     X(route_logits, DS4_N_EXPERT) X(route_probs, DS4_N_EXPERT) \
     X(selected, DS4_N_EXPERT_USED) X(route_weights, DS4_N_EXPERT_USED) \
@@ -41317,6 +41578,7 @@ typedef struct {
     uint32_t plan_rows;
     uint64_t allocation_bytes;
     bool valid, streaming, encoder_resident, compact_carry, prefill_alias, quality;
+    bool packed_candidate_mask;
     uint32_t tp_world, tp_rank;
     bool tp_balanced_route;
     bool tp_gate_fused, shared_done, hc_attn_deferred, hc_ffn_deferred, scalar_decode, kv_stored;
@@ -41360,6 +41622,11 @@ typedef struct {
     DS41_SCRATCH(DS41_FIELD)
 #undef DS41_FIELD
 } ds41_gpu_graph;
+
+static uint32_t ds41_carry_storage_words(const ds41_gpu_graph *g, uint32_t width, uint32_t format) {
+    return ds41_carry_words(width, format,
+        g->compact_carry || (format == DS4_V41_CARRY_MASK && g->packed_candidate_mask));
+}
 
 static bool ds41_read_array(const ds4_model *m, const char *key, uint32_t type,
                             uint64_t count, void *out, size_t bytes) {
@@ -41428,7 +41695,8 @@ static uint64_t ds41_graph_bytes(uint32_t ctx) {
         .prefill_cap = ds41_prefill_limit(ctx),
         .carry_cap = ds41_carry_cap(ctx),
         .prefill_alias = !getenv("DS4_METAL_DISABLE_V41_PREFILL_ALIAS"),
-        .compact_carry = !getenv("DS4_METAL_DISABLE_V41_COMPACT_CARRY")}, *g = &shape;
+        .compact_carry = !getenv("DS4_METAL_DISABLE_V41_COMPACT_CARRY"),
+        .packed_candidate_mask = ds41_pack_candidate_mask()}, *g = &shape;
     uint64_t floats = (uint64_t)40 * 128 * 512;
 #ifdef __APPLE__
     const uint32_t view = ds41_index_bf16_on() ? 64u : 0u;   /* the index keys' bf16 view */
@@ -41446,7 +41714,7 @@ static uint64_t ds41_graph_bytes(uint32_t ctx) {
     if (!g->prefill_alias) { DS41_PREFILL_ALIASES(DS41_BATCH_COUNT) }
 #undef DS41_BATCH_COUNT
 #define DS41_CARRY_COUNT(name, count, format) \
-    floats += (uint64_t)ds41_carry_words(count, format, g->compact_carry) * g->carry_cap;
+    floats += (uint64_t)ds41_carry_storage_words(g, count, format) * g->carry_cap;
     DS41_CARRY_ROWS(DS41_CARRY_COUNT)
 #undef DS41_CARRY_COUNT
     /* Reserve view objects and the bounded host hash-ID array as well. */
@@ -41536,6 +41804,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_alloc(ds41_gpu_graph *g, const ds4_model
     g->prefill_cap = ds41_prefill_limit(ctx);
     g->carry_cap = ds41_carry_cap(ctx);
     g->compact_carry = !getenv("DS4_METAL_DISABLE_V41_COMPACT_CARRY");
+    g->packed_candidate_mask = ds41_pack_candidate_mask();
     g->prefill_alias = !getenv("DS4_METAL_DISABLE_V41_PREFILL_ALIAS");
     g->allocation_bytes = ds41_graph_bytes(ctx);
     g->streaming = streaming;
@@ -41636,10 +41905,10 @@ static DS4_MAYBE_UNUSED bool ds41_graph_alloc(ds41_gpu_graph *g, const ds4_model
     DS41_PREFILL_ROWS(DS41_BATCH_VIEW)
 #undef DS41_BATCH_VIEW
     if (!ds4_gpu_tensor_fill_f32(g->batch.block_mask, 0,
-        (uint64_t)g->prefill_cap * ((g->ctx + 7u) / 8u))) goto fail;
+        (uint64_t)g->prefill_cap * ds41_candidate_mask_words((g->ctx + 7u) / 8u, g->packed_candidate_mask))) goto fail;
 #define DS41_CARRY_ALLOC(name, count, format) \
     if (g->carry_cap && !(g->carry.name = ds4_gpu_tensor_alloc( \
-            (uint64_t)ds41_carry_words(count, format, g->compact_carry) * g->carry_cap * sizeof(float)))) goto fail;
+            (uint64_t)ds41_carry_storage_words(g, count, format) * g->carry_cap * sizeof(float)))) goto fail;
     DS41_CARRY_ROWS(DS41_CARRY_ALLOC)
 #undef DS41_CARRY_ALLOC
 #ifndef __APPLE__
@@ -42202,9 +42471,9 @@ static bool ds41_attention_publish(ds41_gpu_graph *g, const ds4_model *m,
 static bool ds41_attention_candidates(ds41_gpu_graph *g, uint32_t il) {
     const uint32_t pos = g->pos, ratio = ds4_layer_compress_ratio(il);
     const uint32_t n_comp = ratio ? (pos + 1u) / ratio : 0u;
-    /* Up to 2048 blocks every block is a candidate: layer 20 zeroes the mask
-     * and the later layers keep their scores. */
-    if (il == 20 && n_comp && ds41_index_source(il) && (n_comp + 7u) / 8u <= 2048u)
+    /* Up to 2048 blocks every block is a candidate and the packed mask is
+     * unused. Keep the dense mask initialized for the CUDA consumers. */
+    if (!g->packed_candidate_mask && il == 20 && n_comp && ds41_index_source(il) && (n_comp + 7u) / 8u <= 2048u)
         return ds4_gpu_tensor_fill_f32(g->block_mask, 0, (n_comp + 7u) / 8u) != 0;
     if (n_comp && ds41_index_source(il) && (n_comp + 7u) / 8u > 2048u) {
         if (il == 20) {
@@ -42212,9 +42481,13 @@ static bool ds41_attention_candidates(ds41_gpu_graph *g, uint32_t il) {
             g->block_list_mask = NULL;
             if (!ds4_gpu_dsv41_candidate_blocks(g->block_scores, g->index_scores, n_comp, 1, pos, ratio) ||
                 !ds4_gpu_dsv41_indexer_topk_tensor(g->block_selected, g->block_scores, blocks, 1, 2048u) ||
-                !ds4_gpu_dsv4_topk_mask_tensor(g->block_mask, g->block_selected, blocks, 1, 2048u)) return false;
+                !(g->packed_candidate_mask ?
+                    ds4_gpu_dsv41_candidate_mask_batch(g->block_mask, g->block_selected, blocks, 1,
+                        ds41_candidate_mask_words(blocks, true), true) :
+                    ds4_gpu_dsv4_topk_mask_tensor(g->block_mask, g->block_selected, blocks, 1, 2048u))) return false;
         } else if (il > 20 &&
-            !ds4_gpu_dsv41_candidate_filter(g->index_scores, g->block_mask, n_comp, 1, pos, ratio, 0)) return false;
+            !ds4_gpu_dsv41_candidate_filter(g->index_scores, g->block_mask, n_comp, 1, pos, ratio,
+                0, g->packed_candidate_mask)) return false;
     }
     return true;
 }
@@ -42270,7 +42543,7 @@ static bool ds41_attention_select_published(ds41_gpu_graph *g, const ds4_model *
         if (il > 20u && (n_comp + 7u) / 8u > 2048u &&
             ds4_gpu_dsv41_indexer_candidates_tensor(g->selected_comp, g->index_scores, g->block_list,
                 g->index_q, g->index_weights, g->index_cache[owner], g->block_mask, n_comp,
-                1.0f / 64.0f, DS4_N_INDEXER_TOP_K, g->block_list_mask == g->block_mask)) {
+                1.0f / 64.0f, DS4_N_INDEXER_TOP_K, g->block_list_mask == g->block_mask, g->packed_candidate_mask)) {
             g->block_list_mask = g->block_mask;
             return true;
         }
@@ -42588,12 +42861,23 @@ static bool ds41_route_one(ds41_gpu_graph *g, const ds4_model *m,
             DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_EXPERT_WEIGHT_SCALE, 0, 0, true, false,
             g->route_logits)) return false;
 #if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
-#ifndef __APPLE__
+#ifdef __APPLE__
+    /* With the V4.1 shared-event handshake, signal the true route before
+     * the shared expert is encoded; the handshake then owns the demand reads. */
+    const bool v41_handshake = g->streaming && g->scalar_decode && g->tp_world == 1 &&
+        !g->quality && !g->imatrix && DS4_N_EXPERT_USED == 6 &&
+        l->ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS &&
+        l->ffn_down_exps->type == DS4_TENSOR_Q2_K &&
+        ds4_gpu_dsv41_stream_handshake_enabled();
+    if (v41_handshake)
+        (void)ds4_gpu_dsv41_stream_handshake_signal(g->selected, DS4_N_EXPERT_USED);
+#else
+    const bool v41_handshake = false;
     const bool read_early = g->streaming;
 #endif
     if (read_early) {
         const ds4_gpu_stream_expert_table table = ds41_expert_table(m, l, il);
-        if (!ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
+        if (!v41_handshake && !ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
                 &table, g->selected, DS4_N_EXPERT_USED)) return false;
 #ifdef __APPLE__
         /* Demand reads get first place in the SSD queue. Hint the next
@@ -42777,6 +43061,152 @@ static bool ds41_moe(ds41_gpu_graph *g, const ds4_model *m,
     return ds41_route_one(g, m, l, il, token) &&
         ds41_moe_selected(g, m, l, il, g->tp_world == 2) && ds41_moe_finish(g, il);
 }
+
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+/* Seed the SSD expert cache at V4.1 session create from the built-in
+ * hotlist (or DS4_METAL_STREAMING_EXPERT_HOTLIST file), mirroring the
+ * GLM path: a short prompt leaves the prompt-driven prefill seed nearly
+ * empty, so the first decode turns pay a miss storm instead. Metal
+ * only, like ds41_prefill_seed: the whole-table startup read is what
+ * this branch measured, and the CUDA/ROCm V4.1 paths keep their own
+ * cache-fill policies. */
+static bool ds41_seed_streaming_expert_cache_from_hotlist(
+        ds41_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+        uint32_t preload_experts) {
+    if (!g || !g->streaming) return true;
+    if (!m || !w) return false;
+    if (getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_HOTLIST")) return true;
+
+    const char *path = getenv("DS4_METAL_STREAMING_EXPERT_HOTLIST");
+    const bool from_file = path && path[0];
+    const bool profile = getenv("DS4_METAL_STREAMING_EXPERT_HOTLIST_PROFILE") != NULL;
+    /* Clamp to the cache budget exactly like the GLM seeder: the seed
+     * is a hot preload, not a request to read past the budget and let
+     * eviction discard what was read - without it, a machine with a
+     * smaller expert cache still pays the whole-table read at every
+     * session create. */
+    uint32_t cache_budget = 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const ds4_layer_weights *layer = &w->layer[il];
+        if (!layer->ffn_gate_exps || !layer->ffn_down_exps) continue;
+        const uint64_t gate_row_bytes = routed_expert_row_bytes(layer->ffn_gate_exps);
+        const uint64_t down_row_bytes = routed_expert_row_bytes(layer->ffn_down_exps);
+        if (layer->ffn_gate_exps->dim[1] > UINT64_MAX / gate_row_bytes ||
+            layer->ffn_down_exps->dim[1] > UINT64_MAX / down_row_bytes) {
+            fprintf(stderr,
+                    "ds4: V4.1 hotlist seed byte size overflow at layer %u\n",
+                    il);
+            return false;
+        }
+        cache_budget = ds4_gpu_stream_expert_cache_budget_for_expert_size(
+                layer->ffn_gate_exps->dim[1] * gate_row_bytes,
+                layer->ffn_down_exps->dim[1] * down_row_bytes);
+        break;
+    }
+    if (cache_budget == 0) return true;
+    /* The explicit --ssd-streaming-preload-experts count wins, the same
+     * contract the GLM seeder honors (metal_graph_streaming_expert_
+     * preload_count). Unset means the built-in table in full - unlike
+     * GLM's 4096-entry auto cap, deliberately, because full coverage is
+     * where the short-prompt win is measured - with
+     * DS4_METAL_STREAMING_EXPERT_AUTO_PRELOAD_CAP as the same brake the
+     * GLM seeder honors, for file sources as well. A file source
+     * defaults to the cache budget, not the built-in table's size, so
+     * an arbitrary recorded file is not truncated by an unrelated
+     * constant. */
+    uint32_t preload_count = from_file ? cache_budget
+                                       : ds4_default_streaming_hotlist_v41_count;
+    if (preload_experts) {
+        preload_count = preload_experts;
+    } else {
+        const char *cap_env = getenv("DS4_METAL_STREAMING_EXPERT_AUTO_PRELOAD_CAP");
+        if (cap_env && cap_env[0]) {
+            char *end = NULL;
+            unsigned long cap = strtoul(cap_env, &end, 10);
+            if (end != cap_env && *end == '\0' && cap > 0 && cap < preload_count)
+                preload_count = (uint32_t)cap;
+        }
+    }
+    if (preload_count > cache_budget) preload_count = cache_budget;
+    /* Skip when the cache already holds what the seed would install:
+     * the first session create pays the reads, later ones do not. */
+    const uint32_t current_count = ds4_gpu_stream_expert_cache_current_count();
+    if (!from_file && current_count >= preload_count) {
+        if (profile)
+            fprintf(stderr,
+                    "ds4: V4.1 hotlist seed skipped preload=%u current=%u\n",
+                    preload_count,
+                    current_count);
+        return true;
+    }
+    const double t0 = profile ? now_sec() : 0.0;
+
+    int32_t experts[DS4_MAX_LAYER][DS4_MAX_EXPERT];
+    uint32_t priorities[DS4_MAX_LAYER][DS4_MAX_EXPERT];
+    uint32_t counts[DS4_MAX_LAYER];
+    bool seen[DS4_MAX_LAYER][DS4_MAX_EXPERT];
+    memset(experts, 0, sizeof(experts));
+    memset(priorities, 0, sizeof(priorities));
+    memset(counts, 0, sizeof(counts));
+    memset(seen, 0, sizeof(seen));
+
+    uint32_t loaded = 0;
+    if (from_file) {
+        if (!metal_graph_streaming_expert_hotlist_load_file(path,
+                                                            preload_count,
+                                                            experts,
+                                                            priorities,
+                                                            counts,
+                                                            seen,
+                                                            &loaded))
+            return false;
+    } else if (!metal_graph_streaming_expert_hotlist_load_default(preload_count,
+                                                                  experts,
+                                                                  priorities,
+                                                                  counts,
+                                                                  seen,
+                                                                  &loaded)) {
+        return false;
+    }
+    if (loaded == 0) return true;
+
+    uint32_t seeded = 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const uint32_t n = counts[il];
+        if (n == 0) continue;
+        const ds4_layer_weights *layer = &w->layer[il];
+        if (!layer->ffn_gate_exps || !layer->ffn_down_exps) continue;
+        const uint64_t gate_row_bytes = routed_expert_row_bytes(layer->ffn_gate_exps);
+        const uint64_t down_row_bytes = routed_expert_row_bytes(layer->ffn_down_exps);
+        if (layer->ffn_gate_exps->dim[1] > UINT64_MAX / gate_row_bytes ||
+            layer->ffn_down_exps->dim[1] > UINT64_MAX / down_row_bytes) {
+            fprintf(stderr,
+                    "ds4: V4.1 hotlist seed byte size overflow at layer %u\n",
+                    il);
+            return false;
+        }
+        const uint64_t gate_expert_bytes = layer->ffn_gate_exps->dim[1] * gate_row_bytes;
+        const uint64_t down_expert_bytes = layer->ffn_down_exps->dim[1] * down_row_bytes;
+        const ds4_gpu_stream_expert_table table =
+            graph_stream_expert_table_make(m, layer, il,
+                                           gate_expert_bytes,
+                                           down_expert_bytes);
+        if (!ds4_gpu_stream_expert_cache_seed_experts(&table,
+                                                      experts[il],
+                                                      priorities[il],
+                                                      n))
+            return false;
+        seeded += n;
+    }
+    if (profile)
+        fprintf(stderr,
+                "ds4: V4.1 hotlist seed source=%s entries=%u elapsed=%.0f ms\n",
+                from_file ? "file" : "built-in",
+                seeded,
+                (now_sec() - t0) * 1000.0);
+    return true;
+}
+#endif /* __APPLE__ && !DS4_NO_GPU */
 
 static bool ds41_graph_encode_logits(ds41_gpu_graph *g, const ds4_model *m, const ds4_weights *w) {
     return ds41_hc_sum(g->x, g->residual, g->pre, false) && ds41_norm(g->norm, g->x, m, w->output_norm) &&
@@ -43191,7 +43621,8 @@ static bool ds41_attention_publish_batch(ds41_gpu_graph *g, ds41_prefill_row *b,
 static bool ds41_candidates_batch(ds41_gpu_graph *g, uint32_t il, uint32_t n_comp,
                                   uint32_t start, uint32_t off, uint32_t rows) {
     const uint32_t ratio = ds4_layer_compress_ratio(il);
-    const uint32_t blocks = (n_comp + 7u) / 8u, mask_width = (g->ctx + 7u) / 8u;
+    const uint32_t blocks = (n_comp + 7u) / 8u;
+    const uint32_t mask_width = ds41_candidate_mask_words((g->ctx + 7u) / 8u, g->packed_candidate_mask);
     const uint32_t skip = start + 1u < 16385u * ratio ? 16385u * ratio - start - 1u : 0u;
     if (skip >= rows) return true;
     rows -= skip; start += skip; off += skip;
@@ -43203,9 +43634,11 @@ static bool ds41_candidates_batch(ds41_gpu_graph *g, uint32_t il, uint32_t n_com
     if (ok && il == 20u)
         ok = ds4_gpu_dsv41_candidate_blocks(g->block_scores, scores, n_comp, rows, start, ratio) &&
             ds4_gpu_dsv41_candidate_topk_batch(g->block_selected, g->block_scores, blocks, rows, start) &&
-            ds4_gpu_dsv41_candidate_mask_batch(mask, g->block_selected, blocks, rows, mask_width);
+            ds4_gpu_dsv41_candidate_mask_batch(mask, g->block_selected, blocks, rows,
+                mask_width, g->packed_candidate_mask);
     else if (ok && il > 20u)
-        ok = ds4_gpu_dsv41_candidate_filter(scores, mask, n_comp, rows, start, ratio, mask_width);
+        ok = ds4_gpu_dsv41_candidate_filter(scores, mask, n_comp, rows, start, ratio,
+            mask_width, g->packed_candidate_mask);
     ds4_gpu_tensor_free(mask);
     ds4_gpu_tensor_free(scores);
     return ok;
@@ -43978,7 +44411,8 @@ static uint32_t ds41_prefill_count(const ds41_gpu_graph *g, uint32_t remaining) 
 #endif
     }
 #endif
-    if (g->carry_cap && remaining >= (ds41_short_sweep_off() ? 4096u : 3072u) &&
+    if (g->carry_cap && g->prefill_cap >= 2048u &&
+        remaining >= (ds41_short_sweep_off() ? 4096u : 3072u) &&
         !getenv("DS4_METAL_DISABLE_V41_WIDE_PREFILL")) {
         const uint32_t count = remaining < g->carry_cap ? remaining : g->carry_cap;
         /* a short sweep keeps its final partial tile instead of a second decoder
@@ -44081,10 +44515,11 @@ static bool ds41_carry_copy(ds41_gpu_graph *g, uint32_t offset, uint32_t count, 
     if (offset > g->carry_cap || count > g->carry_cap - offset) return false;
     bool ok = true;
 #define DS41_CARRY_COPY(name, width, format) \
-    if (ok && g->compact_carry && (format) != DS4_V41_CARRY_F32) { \
+    if (ok && g->compact_carry && (format) != DS4_V41_CARRY_F32 && \
+        !((format) == DS4_V41_CARRY_MASK && g->packed_candidate_mask)) { \
         ok = ds4_gpu_dsv41_carry_copy(g->carry.name, offset, g->batch.name, width, count, format, store); \
     } else if (ok) { \
-        const uint64_t bytes = (uint64_t)(width) * sizeof(float); \
+        const uint64_t bytes = (uint64_t)ds41_carry_storage_words(g, width, format) * sizeof(float); \
         ok = store ? ds4_gpu_tensor_copy(g->carry.name, offset * bytes, g->batch.name, 0, count * bytes) : \
                      ds4_gpu_tensor_copy(g->batch.name, 0, g->carry.name, offset * bytes, count * bytes); \
     }
@@ -44765,7 +45200,18 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
     ds41_gpu_graph *g = ds41_batch_workspace(graphs, count);
     if (!g) return false;
     const uint32_t rows = (uint32_t)count;
-    const bool prefill_only = prefill_rows == rows && !g->verify_prefix;
+    /* Rows among the first prefill_rows continue the previous row when both
+     * belong to one sequence (the same graph, or verify row graphs sharing
+     * its caches).  Each run of such rows is one prompt or verify segment;
+     * several sessions' verify segments can share the batch. */
+    bool continues[DS4_TP_BATCH_MAX_ROWS] = {false};
+    bool one_sequence = true;
+    for (int i = 1; i < count; i++) {
+        const bool same = graphs[i] == graphs[i - 1] || graphs[i]->window[0] == graphs[i - 1]->window[0];
+        continues[i] = same && (uint32_t)i < prefill_rows;
+        one_sequence = one_sequence && same;
+    }
+    const bool prefill_only = prefill_rows == rows && !g->verify_prefix && one_sequence;
     const bool batch_queue = g->tp_world != 2 &&
         !getenv("DS4_METAL_DISABLE_V41_BATCH_DECODE_PIPELINE");
     const bool shared_owner = g->tp_world == 2 &&
@@ -44809,8 +45255,8 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
     ds4_engram_prefetch *reads[DS4_TP_BATCH_MAX_ROWS][2] = {{NULL}};
     for (int i = 0; ok && i < count; i++) {
         ds41_gpu_graph *s = graphs[i];
-        const bool continued = i > 0 && (uint32_t)i < prefill_rows;
-        positions[i] = s->pos + (continued ? (uint32_t)i : 0u);
+        const bool continued = continues[i];
+        positions[i] = continued ? positions[i - 1] + 1u : s->pos;
         history[i] = continued ? history[i - 1] : s->history;
         ok = ds4_engram_hash(&s->engram, &history[i], &tokens[i], NULL, 1, &ids[i][0][0]);
         for (unsigned table = 0; ok && !batch_read && table < 2; table++) {
@@ -63627,6 +64073,9 @@ typedef struct ds4_dspark_spec_stats {
     uint64_t tail_skips;
     uint64_t verifier_unavailable;
     uint64_t verifier_errors;
+    uint64_t lookup_cycles;
+    uint64_t lookup_proposed_tokens;
+    uint64_t lookup_accepted_tokens;
     double target_ms;
     double saved_ms;
     double propose_ms;
@@ -65682,6 +66131,27 @@ bool ds4_engine_has_mtp(ds4_engine *e) {
 
 bool ds4_engine_mtp_exact_sampling(ds4_engine *e) {
     return e && e->dspark_exact_sampling;
+}
+
+void ds4_session_qwen_mtp_stats(ds4_session *s, ds4_qwen_mtp_stats *out) {
+    memset(out, 0, sizeof(*out));
+    if (!s || !s->engine) return;
+    out->enabled = s->engine->glm_mtp;
+    out->max_ctx = 0;
+    out->pos = s->checkpoint.len;
+    /* Qwen MTP is not context-gated: speculation runs whenever --mtp is set. */
+    out->active = out->enabled;
+#ifndef DS4_NO_GPU
+    out->cycles = s->qwen4_spec_cycles;
+    out->accepted = s->qwen4_spec_accepted;
+    out->committed = s->qwen4_spec_accepted;
+#endif
+}
+
+const char *ds4_engine_ple_mode(ds4_engine *e) {
+    /* Main uses embedded BF16 n-grams (ngram_fd pread), not a --ple sidecar. */
+    if (e && e->model.ngram_tensor && e->model.ngram_fd >= 0) return "native-bf16";
+    return "off";
 }
 
 int ds4_engine_mtp_draft_tokens(ds4_engine *e) {
@@ -75979,6 +76449,47 @@ void ds4_apply_qwen4_sampling_defaults(ds4_engine *e, ds4_think_mode mode,
     if (!options->presence_penalty_set) options->presence_penalty = thinking ? 0.0f : 1.5f;
 }
 
+/* CUDA leaves the V4.1 drafter's routed experts (about 7 GB) to be copied on
+ * first use. That copy is CPU-bound, so the first draft stalls about 25 s and
+ * blocks every other session's prefill. Copy them before serving instead; the
+ * memory budget already counts the whole drafter. ROCm makes it resident.
+ * Streaming maps the target's token spans at its first prefill; that swaps the
+ * registered host map away from the drafter's and drops every cached range,
+ * so do that swap first or the copy below is thrown away. */
+bool ds4_engine_prepare_drafter(ds4_engine *e) {
+#if defined(DS4_HAS_DEEPSEEK41_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    if (!e || e->backend != DS4_BACKEND_CUDA || !e->dspark ||
+        !e->dspark_weights.v41 || !e->mtp_model.map) return true;
+    if (e->ssd_streaming && !metal_graph_stream_map_token(&e->model, &e->weights))
+        return false;
+    const ds4_dspark_weights *dw = &e->dspark_weights;
+    const uint32_t n_stages = dw->n_stages < DS4_DSPARK_MAX_STAGES ?
+        dw->n_stages : DS4_DSPARK_MAX_STAGES;
+    bool ok = true;
+    for (uint32_t s = 0; ok && s < n_stages; s++) {
+        const ds4_layer_weights *l = &dw->stage[s].block;
+        const ds4_tensor *experts[3] = {l->ffn_gate_exps, l->ffn_up_exps, l->ffn_down_exps};
+        for (int i = 0; ok && i < 3; i++) {
+            const ds4_tensor *t = experts[i];
+            if (!t) continue;
+            /* Direct file reads are fast; fall back to the mapped copy when
+             * the fd cache budget is spent. */
+            (void)ds4_gpu_set_model_fd_for_map(e->mtp_model.fd, e->mtp_model.map);
+            ok = ds4_gpu_cache_model_range(e->mtp_model.map, e->mtp_model.size,
+                                           t->abs_offset, t->bytes, "dspark routed experts") != 0;
+            (void)ds4_gpu_set_model_fd_for_map(e->model.fd, e->model.map);
+            if (!ok)
+                ok = ds4_gpu_cache_model_range(e->mtp_model.map, e->mtp_model.size,
+                                               t->abs_offset, t->bytes, "dspark routed experts") != 0;
+        }
+    }
+    return ok;
+#else
+    (void)e;
+    return true;
+#endif
+}
+
 bool ds4_engine_is_qwen4(ds4_engine *e) {
     (void)e;
     return ds4_model_is_qwen4();
@@ -76879,6 +77390,17 @@ void ds4_engine_close(ds4_engine *e) {
 }
 
 #ifndef DS4_NO_GPU
+/* Prompt-lookup drafting is part of the release speculative path; DS4_LOOKUP=0
+ * turns it off only to measure what it contributes. */
+static bool ds4_lookup_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *env = getenv("DS4_LOOKUP");
+        enabled = !(env && !strcmp(env, "0"));
+    }
+    return enabled != 0;
+}
+
 static bool ds4_dspark_stats_enabled(void) {
     const char *env = getenv("DS4_DSPARK_STATS");
     return env && env[0] && strcmp(env, "0") != 0;
@@ -76991,6 +77513,16 @@ static void ds4_session_print_dspark_stats(const ds4_session *s) {
             net_saved,
             draft_hist,
             accept_hist);
+    if (st->lookup_cycles) {
+        fprintf(stderr,
+                "ds4: prompt lookup cycles=%llu proposed=%llu accepted=%llu accept_rate=%.2f%%\n",
+                (unsigned long long)st->lookup_cycles,
+                (unsigned long long)st->lookup_proposed_tokens,
+                (unsigned long long)st->lookup_accepted_tokens,
+                st->lookup_proposed_tokens ?
+                    100.0 * (double)st->lookup_accepted_tokens /
+                    (double)st->lookup_proposed_tokens : 0.0);
+    }
 }
 #endif
 
@@ -77078,8 +77610,26 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
                 free(s);
                 return 1;
             }
-            s->ds41_graph.allocation_bytes += UINT64_C(64) << 20;
+            /* ds41_fixed_memory() already reserves the 64 MiB of DSpark buffers
+             * per session; adding them here again made every session after the
+             * first fail admission. */
         }
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+        /* Warm the SSD expert cache from the routing hotlist before the
+         * first prompt, like the GLM path; short prompts otherwise start
+         * with an almost-empty cache. Cold mode measures the empty cache
+         * on purpose. TP runs untested with the seed; it normally runs
+         * resident (no --ssd-streaming), so the gate is precautionary. */
+        if (e->ssd_streaming && !e->ssd_streaming_cold && !e->tp.active &&
+            !ds41_seed_streaming_expert_cache_from_hotlist(&s->ds41_graph,
+                                                           &e->model,
+                                                           &e->weights,
+                                                           e->ssd_streaming_preload_experts)) {
+            ds41_graph_free(&s->ds41_graph);
+            free(s);
+            return 1;
+        }
+#endif
         if (e->tp.active) {
             s->ds41_graph.tp_world = 2;
             s->ds41_graph.tp_balanced_route = e->tp.v41_balanced_route;
@@ -79860,15 +80410,26 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             s->checkpoint_valid = false;
         }
         bool pending_logits = false, interrupted = false, decoder_pending = false;
+        /* A cancel keeps the finished prefix: no sweep stops mid-layer once the
+         * graph holds tokens, and a pending decoder gets one closing sweep.
+         * The drain costs at most two sweeps (DS4_V41_DISABLE_CANCEL_FLUSH=1
+         * restores the immediate stop that discards the whole graph). */
+        const bool cancel_flush = !getenv("DS4_V41_DISABLE_CANCEL_FLUSH");
+        bool finishing = false;
         ds41_encoder_residency encoder = {0};
         ds41_encoder_acquire(g, &e->model, &e->weights,
             (uint32_t)(prompt->len - s->checkpoint.len), &encoder, s->cancel, s->cancel_ud);
         for (int i = s->checkpoint.len; i < prompt->len;) {
-            if (ds4_session_cancelled(s)) {
-                interrupted = true;
-                break;
+            if (!finishing && ds4_session_cancelled(s)) {
+                if (!cancel_flush || !decoder_pending) {
+                    interrupted = true;
+                    break;
+                }
+                finishing = true;
             }
             const uint32_t remaining = (uint32_t)(prompt->len - i);
+            ds4_session_cancel_fn chunk_cancel =
+                cancel_flush && (finishing || g->pos > 0u) ? NULL : s->cancel;
             if (g->encoder_resident && remaining < 768u)
                 ds41_encoder_release(g, &e->model, &encoder);
             const uint32_t short_count = decoder_pending ? 0u :
@@ -79876,7 +80437,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             const uint32_t count = short_count ? short_count : g->encoder_resident ?
                 (remaining - 512u < g->prefill_cap ? remaining - 512u : g->prefill_cap) :
                 ds41_prefill_count(g, remaining);
-            const bool defer_decoder = !g->encoder_resident && count >= 16384u &&
+            const bool defer_decoder = !finishing && !g->encoder_resident && count >= 16384u &&
                 remaining - count >= 8192u &&
                 !getenv("DS4_METAL_DISABLE_V41_DECODER_SUFFIX") &&
                 !getenv("DS4_METAL_DISABLE_V41_DEFER_DECODER");
@@ -79888,10 +80449,10 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                 layer_major ?
                 (defer_decoder || decoder_pending ?
                  ds41_graph_prefill_sweep(g, &e->model, &e->weights, prompt->v + i, count,
-                    s->progress, s->progress_ud, prompt->len, s->cancel, s->cancel_ud,
+                    s->progress, s->progress_ud, prompt->len, chunk_cancel, s->cancel_ud,
                     defer_decoder, decoder_pending) :
                  ds41_graph_prefill(g, &e->model, &e->weights, prompt->v + i, count,
-                    s->progress, s->progress_ud, prompt->len, s->cancel, s->cancel_ud)) :
+                    s->progress, s->progress_ud, prompt->len, chunk_cancel, s->cancel_ud)) :
                 ds41_graph_step(g, &e->model, &e->weights, prompt->v[i], NULL);
             if (!ok) {
                 ds41_encoder_release(g, &e->model, &encoder);
@@ -79911,6 +80472,10 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             s->checkpoint_valid = false;
             if (s->progress)
                 s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
+            if (finishing) {
+                interrupted = true;
+                break;
+            }
         }
         ds41_encoder_release(g, &e->model, &encoder);
         if (decoder_pending) {
@@ -82783,26 +83348,34 @@ static bool glm53_graph_encode_native_session_batch(
 }
 
 #ifdef DS4_HAS_DEEPSEEK41_GPU
+static bool ds41_backend_rows_supported(const ds4_engine *e) {
+    return e->backend == DS4_BACKEND_CUDA ?
+        metal_graph_tp_env_flag("DS4_CUDA_SESSION_BATCH_MOE", true) :
+        e->backend == DS4_BACKEND_METAL && !getenv("DS4_METAL_DISABLE_V41_SESSION_BATCH");
+}
+
+/* Whether a session's graph can be one or more rows of ds41_graph_step_batch. */
+static bool ds41_session_rows_supported(const ds4_session *s, const ds4_engine *e) {
+    return s && s->engine == e && s->ds41_graph_ready && s->checkpoint_valid && !s->distributed &&
+        (e->backend == DS4_BACKEND_CUDA ? ds41_cuda_row_batch_supported(&s->ds41_graph, &e->weights) :
+                                          !s->ds41_graph.streaming) &&
+        !s->ds41_graph.imatrix && !s->ds41_graph.quality &&
+        s->ds41_graph.valid && !s->ds41_graph.image_count &&
+        s->ds41_graph.pos == (uint32_t)s->checkpoint.len;
+}
+
 static bool ds41_sessions_batch_supported(ds4_decode_item *items, int count,
                                           const ds4_engine *e) {
     if (!items || count < 2 || count > DS4_TP_BATCH_MAX_ROWS || !e ||
-        e->support_kind != DS4_SUPPORT_NONE)
-        return false;
-    const bool cuda = e->backend == DS4_BACKEND_CUDA;
-    if (cuda ? !metal_graph_tp_env_flag("DS4_CUDA_SESSION_BATCH_MOE", true) :
-        (e->backend != DS4_BACKEND_METAL || getenv("DS4_METAL_DISABLE_V41_SESSION_BATCH")))
+        e->support_kind != DS4_SUPPORT_NONE || !ds41_backend_rows_supported(e))
         return false;
     ds41_gpu_graph *graphs[DS4_TP_BATCH_MAX_ROWS];
     for (int i = 0; i < count; i++) {
         ds4_session *s = items[i].session;
-        if (!s || s->engine != e || !s->ds41_graph_ready || !s->checkpoint_valid || s->distributed ||
-            (cuda ? !ds41_cuda_row_batch_supported(&s->ds41_graph, &e->weights) : s->ds41_graph.streaming) ||
-            s->ds41_graph.imatrix || s->ds41_graph.quality ||
-            !s->ds41_graph.valid || s->ds41_graph.image_count ||
-            s->ds41_graph.pos != (uint32_t)s->checkpoint.len) return false;
+        if (!ds41_session_rows_supported(s, e)) return false;
         /* Smaller TP batches lose to ordered decode. Single-host execution
          * starts at two; the network crossover is backend-specific. */
-        if (s->ds41_graph.tp_world == 2 && count < (cuda ? 5 : 3)) return false;
+        if (s->ds41_graph.tp_world == 2 && count < (e->backend == DS4_BACKEND_CUDA ? 5 : 3)) return false;
         graphs[i] = &s->ds41_graph;
     }
     return ds41_batch_workspace(graphs, count) != NULL;
@@ -84745,6 +85318,55 @@ int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *items, int count
     return 0;
 }
 
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+static int ds41_sessions_speculate_batch(ds4_decode_item *items, int count, const int *limits,
+        int eos, int (*accepted)[DS4_SPEC_BLOCK_MAX], int *n_accepted, char *err, size_t errlen);
+#endif
+
+int ds4_sessions_eval_batch_speculative(ds4_decode_item *items, int count, const int *limits,
+                                        int eos_token, int (*accepted)[DS4_SPEC_BLOCK_MAX],
+                                        int *n_accepted, char *err, size_t errlen) {
+    if (!items || count <= 0 || !limits || !accepted || !n_accepted || !items[0].session) {
+        if (err && errlen) snprintf(err, errlen, "empty speculative decode batch");
+        return 1;
+    }
+    ds4_engine *e = items[0].session->engine;
+    for (int i = 0; i < count; i++) {
+        ds4_session *s = items[i].session;
+        if (!s || s->engine != e || !e) {
+            if (err && errlen) snprintf(err, errlen, "decode batch item %d belongs to a different engine", i);
+            return 1;
+        }
+        if (items[i].token < 0 || items[i].token >= (int)DS4_N_VOCAB) {
+            if (err && errlen) snprintf(err, errlen, "decode batch item %d has an invalid token", i);
+            return 1;
+        }
+        for (int j = 0; j < i; j++) {
+            if (items[j].session == s) {
+                if (err && errlen) snprintf(err, errlen, "decode batch repeats session at items %d and %d", j, i);
+                return 1;
+            }
+        }
+        if (s->checkpoint.len >= s->ctx_size) {
+            if (err && errlen) snprintf(err, errlen, "decode batch item %d reached its context limit", i);
+            return 1;
+        }
+    }
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+    if (ds4_session_is_ds41(items[0].session))
+        return ds41_sessions_speculate_batch(items, count, limits, eos_token,
+                                             accepted, n_accepted, err, errlen);
+#else
+    (void)eos_token;
+#endif
+    /* Qwen3.8 MTP verifies one draft per session. */
+    int (*pairs)[2] = xmalloc((size_t)count * sizeof(*pairs));
+    const int rc = ds4_sessions_eval_batch_speculative_argmax(items, count, pairs, n_accepted, err, errlen);
+    for (int i = 0; rc == 0 && i < count; i++) memcpy(accepted[i], pairs[i], (size_t)n_accepted[i] * sizeof(int));
+    free(pairs);
+    return rc;
+}
+
 int ds4_sessions_eval_batch(ds4_decode_item *items, int count,
                             char *err, size_t errlen) {
     if (!items || count <= 0) {
@@ -85691,6 +86313,29 @@ static int ds4_session_eval_dspark_speculative_stochastic(
         }
         ds4_session_dspark_scheduler_note(
             s, 0, false, DS4_DSPARK_STOCH_EXTRA_MS());
+        DS4_DSPARK_STOCH_FINISH();
+        return n_accept;
+    }
+    if (draft_n == 1) {
+        /* Position 0 just got accepted above and it's the entire draft, so
+         * there is nothing left for the batched verifier to check -- the
+         * only remaining work is committing drafts[0] and obtaining next-
+         * token logits, which a plain decode step gives at a fraction of
+         * the cost of a full multi-layer batch dispatch at n_tokens == 1
+         * (mirrors the position-0-rejection cheap path just above). */
+        if (ds4_session_eval_probe_tp(s, drafts[0], false, err, errlen) != 0) {
+            DS4_DSPARK_STOCH_FINISH();
+            return -1;
+        }
+        accepted[n_accept++] = drafts[0];
+        if (stats_enabled) {
+            s->dspark_stats.full_accepts++;
+            s->dspark_stats.direct_full_commits++;
+            s->dspark_stats.accepted_draft_tokens += 1;
+            ds4_dspark_stats_note_len(s->dspark_stats.accepted_len_hist, 1);
+        }
+        ds4_session_dspark_scheduler_note(
+            s, 1, false, DS4_DSPARK_STOCH_EXTRA_MS());
         DS4_DSPARK_STOCH_FINISH();
         return n_accept;
     }
@@ -89104,19 +89749,37 @@ int ds4_test_ds41_verify_tokens(ds4_session *s, const int *tokens, int count,
     return 0;
 }
 #endif
-static int ds41_session_speculate(ds4_session *s, int first_token, int cap, int eos,
-        bool ignore_eos, ds4_think_mode think_mode, float temperature, int top_k,
-        float top_p, float min_p, uint64_t *rng, int *accepted, char *err, size_t errlen) {
+/* One proposed verify block: tokens[0] is the fed token, tokens[1..count)
+ * the drafts, of which the first `drafted` came from the DSpark drafter and
+ * the rest from prompt lookup. */
+#define DS41_PROPOSE_CANCELLED (-2)
+
+typedef struct {
+    int tokens[DS41_VERIFY_ROWS];
+    uint32_t count, drafted;
+    bool lookup_only;
+    double started;
+} ds41_proposal;
+
+/* Propose drafts after first_token.  Returns 1 with a block of at least two
+ * rows, 0 when the token should be decoded on its own (nothing is changed),
+ * DS41_PROPOSE_CANCELLED when the session was cancelled (nothing is changed),
+ * or -1 after invalidating the session.  Without allow_drafter only a strong
+ * lookup match is proposed and the drafter scheduler is left untouched. */
+static int ds41_session_propose(ds4_session *s, int first_token, int cap, int eos,
+        bool ignore_eos, ds4_think_mode think_mode, bool allow_drafter, float temperature,
+        int top_k, float top_p, float min_p, uint64_t *rng, bool exact, ds41_proposal *p) {
     ds4_engine *e = s->engine;
     ds41_gpu_graph *g = &s->ds41_graph;
     ds41_dspark *d = g->dspark;
-    if (!accepted || cap < 1 || !s->checkpoint_valid || !g->valid ||
-        g->pos != (uint32_t)s->checkpoint.len) return -1;
+    p->count = 1;
+    p->drafted = 0;
+    p->lookup_only = false;
+    p->tokens[0] = first_token;
     if (cap > (int)(g->ctx - g->pos)) cap = (int)(g->ctx - g->pos);
-    if (cap < 1) return 0;
     if (cap > (int)DS41_VERIFY_ROWS) cap = DS41_VERIFY_ROWS;
     const uint32_t draft_cap = ds4_dspark_env_u32("DS4_DSPARK_VERIFY_CAP", 0);
-    if (draft_cap && draft_cap < (uint32_t)cap - 1u) cap = (int)draft_cap + 1;
+    if (draft_cap && cap > 1 && draft_cap < (uint32_t)cap - 1u) cap = (int)draft_cap + 1;
     const bool stats = ds4_dspark_stats_enabled();
     if (stats) { s->dspark_stats.cycles++; s->dspark_stats.first_tokens++; }
     bool ready = d && !e->quality && !e->dspark_strict && cap > 1 &&
@@ -89127,59 +89790,150 @@ static int ds41_session_speculate(ds4_session *s, int first_token, int cap, int 
     if (ready) for (uint32_t pos = g->pos > 128u ? g->pos - 128u : 0; pos < g->pos; pos++)
         for (unsigned stage = 0; stage < 3; stage++)
             ready = ready && d->positions[stage][pos % 128u] == pos;
-    if (ready && ds4_session_cancelled(s)) {
-        snprintf(err, errlen, "interrupted");
-        return -1;
-    }
-    ready = ready && !ds4_session_dspark_scheduler_should_skip(s);
+    if (ready && ds4_session_cancelled(s)) return DS41_PROPOSE_CANCELLED;
+    /* A long verbatim match in the session's own history is a better draft
+     * than the drafter and costs nothing to propose, so it skips both the
+     * drafter pass and its scheduler (whose acceptance window measures the
+     * drafter alone). */
+    int look[DS41_VERIFY_ROWS - 1u];
+    const ds4_lookup_result lk = ready && ds4_lookup_enabled() ?
+        ds4_lookup_propose(s->checkpoint.v, s->checkpoint.len, first_token, look, cap - 1) :
+        (ds4_lookup_result){0, 0};
+    const bool lookup_only = lk.match >= DS4_LOOKUP_STRONG_MATCH;
+    ready = ready && (lookup_only ||
+        (allow_drafter && !ds4_session_dspark_scheduler_should_skip(s)));
     if (!ready) {
         if (stats) s->dspark_stats.no_draft++;
-        if (ds4_session_eval(s, first_token, err, errlen)) return -1;
-        accepted[0] = first_token;
-        return 1;
+        return 0;
     }
-    const bool exact = temperature > 0 && e->dspark_exact_sampling;
-    const double started = now_sec();
-    if (!ds41_session_draft(s, first_token))
-        goto fail;
-    int tokens[DS41_VERIFY_ROWS] = {first_token};
+    p->lookup_only = lookup_only;
+    p->started = now_sec();
+    int *tokens = p->tokens;
     uint32_t count = 1;
-    for (; count < (uint32_t)cap; count++) {
-        const uint32_t row = count - 1u;
-        float confidence;
-        if (!ds41_dspark_markov(d, &e->mtp_model, row, tokens[row], &confidence)) goto fail;
-        if (e->dspark_confidence_threshold > 0 &&
-            sigmoid_stable(confidence) < e->dspark_confidence_threshold) break;
-        const float *qlogits = d->host_logits + (uint64_t)row * DS4_N_VOCAB;
-        if (exact) {
-            float *q = d->draft_probs + (uint64_t)row * DS4_N_VOCAB;
-            if (!rng || !sample_build_probabilities(qlogits, DS4_N_VOCAB,
-                temperature, top_k, top_p, min_p, q)) goto fail;
-            tokens[count] = sample_probabilities(q, DS4_N_VOCAB, rng);
-        } else tokens[count] = sample_argmax(qlogits, DS4_N_VOCAB);
-        if (ignore_eos && ds4_token_is_stop_for_think_mode(e, tokens[count], think_mode)) break;
-        if (tokens[count] == eos) { count++; break; }
+    if (!lookup_only) {
+        if (!ds41_session_draft(s, first_token)) goto fail;
+        for (; count < (uint32_t)cap; count++) {
+            const uint32_t row = count - 1u;
+            float confidence;
+            if (!ds41_dspark_markov(d, &e->mtp_model, row, tokens[row], &confidence)) goto fail;
+            if (e->dspark_confidence_threshold > 0 &&
+                sigmoid_stable(confidence) < e->dspark_confidence_threshold) break;
+            const float *qlogits = d->host_logits + (uint64_t)row * DS4_N_VOCAB;
+            if (exact) {
+                float *q = d->draft_probs + (uint64_t)row * DS4_N_VOCAB;
+                if (!rng || !sample_build_probabilities(qlogits, DS4_N_VOCAB,
+                    temperature, top_k, top_p, min_p, q)) goto fail;
+                tokens[count] = sample_probabilities(q, DS4_N_VOCAB, rng);
+            } else tokens[count] = sample_argmax(qlogits, DS4_N_VOCAB);
+            if (ignore_eos && ds4_token_is_stop_for_think_mode(e, tokens[count], think_mode)) break;
+            if (tokens[count] == eos) { count++; break; }
+        }
+        p->drafted = count - 1u;
     }
+    /* Past a drafter that stopped early, a weaker match may finish the block
+     * when the two independent sources agree on everything drafted so far:
+     * the drafter read the hidden state, the lookup read the text. */
+    const uint32_t drafted = p->drafted;
+    const bool lookup_extends = !lookup_only && lk.n > 0 &&
+        drafted >= DS4_LOOKUP_AGREE && drafted < (uint32_t)lk.n &&
+        tokens[drafted] != eos &&
+        !memcmp(tokens + 1, look, drafted * sizeof(tokens[0]));
+    if (lookup_only || lookup_extends) {
+        for (; count < (uint32_t)cap && count - 1u < (uint32_t)lk.n; count++) {
+            tokens[count] = look[count - 1u];
+            if (ignore_eos && ds4_token_is_stop_for_think_mode(e, tokens[count], think_mode)) break;
+            if (exact) {
+                /* A point-mass proposal keeps exact acceptance exact: accept
+                 * with p(token), otherwise sample the residual p without it. */
+                float *q = d->draft_probs + (uint64_t)(count - 1u) * DS4_N_VOCAB;
+                memset(q, 0, (uint64_t)DS4_N_VOCAB * sizeof(*q));
+                q[tokens[count]] = 1.0f;
+            }
+            if (tokens[count] == eos) { count++; break; }
+        }
+        if (stats) {
+            s->dspark_stats.lookup_cycles++;
+            s->dspark_stats.lookup_proposed_tokens += count - 1u - drafted;
+        }
+    }
+    p->count = count;
     if (count == 1) {
         if (stats) {
             s->dspark_stats.no_draft++;
-            s->dspark_stats.propose_ms += (now_sec() - started) * 1000;
+            s->dspark_stats.propose_ms += (now_sec() - p->started) * 1000;
         }
-        ds4_session_dspark_scheduler_note(s, 0, true, 0.0);
+        if (!lookup_only) ds4_session_dspark_scheduler_note(s, 0, true, 0.0);
+        return 0;
+    }
+    if (ds4_session_cancelled(s)) return DS41_PROPOSE_CANCELLED;
+    if (stats) {
+        s->dspark_stats.propose_ms += (now_sec() - p->started) * 1000;
+        s->dspark_stats.proposed_tokens += count - 1u;
+        ds4_dspark_stats_note_len(s->dspark_stats.draft_len_hist, count - 1u);
+    }
+    return 1;
+fail:
+    if (ds4_gpu_commands_active()) (void)ds4_gpu_end_commands();
+    g->valid = s->checkpoint_valid = false;
+    if (stats) s->dspark_stats.verifier_errors++;
+    return -1;
+}
+
+/* Account one committed verify block: lookup rows are never credited to the
+ * drafter scheduler, which decides only whether the drafter pays. */
+static void ds41_session_note_verified(ds4_session *s, const ds41_proposal *p,
+                                       uint32_t keep, double proposed) {
+    const uint32_t accepted_drafts = keep - 1u;
+    if (!p->lookup_only)
+        ds4_session_dspark_scheduler_note(s, accepted_drafts < p->drafted ? accepted_drafts : p->drafted,
+                                          false, 0.0);
+    if (!ds4_dspark_stats_enabled()) return;
+    if (accepted_drafts > p->drafted)
+        s->dspark_stats.lookup_accepted_tokens += accepted_drafts - p->drafted;
+    s->dspark_stats.verify_ms += (now_sec() - proposed) * 1000;
+    s->dspark_stats.accepted_draft_tokens += accepted_drafts;
+    ds4_dspark_stats_note_len(s->dspark_stats.accepted_len_hist, accepted_drafts);
+    if (keep == p->count) {
+        s->dspark_stats.full_accepts++;
+        s->dspark_stats.direct_full_commits++;
+    } else {
+        s->dspark_stats.partial_accepts++;
+        s->dspark_stats.direct_partial_commits++;
+    }
+}
+
+static int ds41_session_speculate(ds4_session *s, int first_token, int cap, int eos,
+        bool ignore_eos, ds4_think_mode think_mode, float temperature, int top_k,
+        float top_p, float min_p, uint64_t *rng, int *accepted, char *err, size_t errlen) {
+    ds4_engine *e = s->engine;
+    ds41_gpu_graph *g = &s->ds41_graph;
+    ds41_dspark *d = g->dspark;
+    if (!accepted || cap < 1 || !s->checkpoint_valid || !g->valid ||
+        g->pos != (uint32_t)s->checkpoint.len) return -1;
+    if (cap > (int)(g->ctx - g->pos)) cap = (int)(g->ctx - g->pos);
+    if (cap < 1) return 0;
+    const bool stats = ds4_dspark_stats_enabled();
+    const bool exact = temperature > 0 && e->dspark_exact_sampling;
+    ds41_proposal p;
+    const int proposed_rc = ds41_session_propose(s, first_token, cap, eos, ignore_eos,
+        think_mode, true, temperature, top_k, top_p, min_p, rng, exact, &p);
+    if (proposed_rc == DS41_PROPOSE_CANCELLED) {
+        snprintf(err, errlen, "interrupted");
+        return -1;
+    }
+    if (proposed_rc < 0) {
+        snprintf(err, errlen, "V4.1 DSpark draft/verification failed at position %u", g->pos);
+        if (e->tp.active) ds4_tp_mark_failed(e->tp.ctx);
+        return -1;
+    }
+    if (proposed_rc == 0) {
         if (ds4_session_eval(s, first_token, err, errlen)) return -1;
         accepted[0] = first_token;
         return 1;
     }
-    if (ds4_session_cancelled(s)) {
-        snprintf(err, errlen, "interrupted");
-        return -1;
-    }
+    const int *tokens = p.tokens;
+    const uint32_t count = p.count;
     const double proposed = now_sec();
-    if (stats) {
-        s->dspark_stats.propose_ms += (proposed - started) * 1000;
-        s->dspark_stats.proposed_tokens += count - 1u;
-        ds4_dspark_stats_note_len(s->dspark_stats.draft_len_hist, count - 1u);
-    }
     if (!ds41_session_verify(s, tokens, count)) goto fail;
     uint32_t keep = 1;
     int correction = -1;
@@ -89203,19 +89957,7 @@ static int ds41_session_speculate(ds4_session *s, int first_token, int cap, int 
         accepted[i] = tokens[i];
     }
     const uint32_t accepted_drafts = keep - 1u;
-    ds4_session_dspark_scheduler_note(s, accepted_drafts, false, 0.0);
-    if (stats) {
-        s->dspark_stats.verify_ms += (now_sec() - proposed) * 1000;
-        s->dspark_stats.accepted_draft_tokens += accepted_drafts;
-        ds4_dspark_stats_note_len(s->dspark_stats.accepted_len_hist, accepted_drafts);
-        if (keep == count) {
-            s->dspark_stats.full_accepts++;
-            s->dspark_stats.direct_full_commits++;
-        } else {
-            s->dspark_stats.partial_accepts++;
-            s->dspark_stats.direct_partial_commits++;
-        }
-    }
+    ds41_session_note_verified(s, &p, keep, proposed);
     if (correction >= 0) {
         if (ds4_session_eval(s, correction, err, errlen)) return -1;
         accepted[keep++] = correction;
@@ -89225,8 +89967,8 @@ static int ds41_session_speculate(ds4_session *s, int first_token, int cap, int 
     }
     if (getenv("DS4_DSPARK_SPEC_LOG")) fprintf(stderr,
         "ds4: V4.1 DSpark proposed=%u accepted=%u draft=%.3f ms verify=%.3f ms\n",
-        count - 1u, accepted_drafts, (proposed - started) * 1000, (now_sec() - proposed) * 1000);
-    if (stats) s->dspark_stats.total_ms += (now_sec() - started) * 1000;
+        count - 1u, accepted_drafts, (proposed - p.started) * 1000, (now_sec() - proposed) * 1000);
+    if (stats) s->dspark_stats.total_ms += (now_sec() - p.started) * 1000;
     return (int)keep;
 fail:
     if (ds4_gpu_commands_active()) (void)ds4_gpu_end_commands();
@@ -89235,6 +89977,165 @@ fail:
     snprintf(err, errlen, "V4.1 DSpark draft/verification failed at position %u", g->pos);
     if (e->tp.active) ds4_tp_mark_failed(e->tp.ctx);
     return -1;
+}
+
+/* Ordered fallback: one complete speculative cycle per session.  A member
+ * cancelled by its client still decodes its fed token, as in the plain
+ * ordered batch: the other members' requests must not fail with it. */
+static int ds4_sessions_speculate_ordered(ds4_decode_item *items, int count, const int *limits,
+        int eos, int (*accepted)[DS4_SPEC_BLOCK_MAX], int *n_accepted, char *err, size_t errlen) {
+    for (int i = 0; i < count; i++) {
+        ds4_session *s = items[i].session;
+        const int limit = limits[i] < 1 ? 1 : limits[i] > DS4_SPEC_BLOCK_MAX ? DS4_SPEC_BLOCK_MAX : limits[i];
+        int n = ds4_session_cancelled(s) ? 0 :
+            ds4_session_eval_speculative_argmax(s, items[i].token, limit, eos,
+                                                accepted[i], DS4_SPEC_BLOCK_MAX, err, errlen);
+        if ((n == 0 || (n < 0 && s->checkpoint_valid && ds4_session_cancelled(s))) &&
+            ds4_session_eval(s, items[i].token, err, errlen) == 0) {
+            accepted[i][0] = items[i].token;
+            n = 1;
+        }
+        if (n <= 0) {
+            for (int j = 0; j < count; j++) ds4_session_invalidate(items[j].session);
+            return 1;
+        }
+        n_accepted[i] = n;
+    }
+    return 0;
+}
+
+static bool ds41_spec_batch_supported(ds4_decode_item *items, int count, const ds4_engine *e) {
+    if (count < 1 || count > DS4_TP_BATCH_MAX_ROWS || e->tp.active || e->quality ||
+        e->support_kind != DS4_SUPPORT_DSPARK || !e->dspark || !ds41_backend_rows_supported(e))
+        return false;
+    for (int i = 0; i < count; i++) {
+        const ds4_session *s = items[i].session;
+        if (!ds41_session_rows_supported(s, e) || !s->ds41_graph.dspark ||
+            s->ds41_graph.prefill_cap < DS4_TP_BATCH_MAX_ROWS) return false;
+    }
+    return true;
+}
+
+/* Several sessions' verify blocks share one target step.
+ *
+ * The step has DS4_TP_BATCH_MAX_ROWS rows.  Every session needs one for the
+ * token it feeds; the spare rows are split evenly as draft budget, so the
+ * more sessions are decoding the less each speculates, and with as many
+ * sessions as rows this is plain batched decode.  Lookup drafts cost nothing
+ * to propose.  The drafter runs only for a share of at least two rows: its
+ * own pass costs more than a single row can return.
+ *
+ * Acceptance is greedy, as in the single-session opportunistic mode: the fed
+ * token was sampled by the caller, drafts are committed while they match the
+ * target's argmax.  Verify segments go first: the batch workspace is the
+ * first graph among equals, so with the server's equal-context slots it is a
+ * verify row graph, as in single-session verification. */
+static int ds41_sessions_speculate_batch(ds4_decode_item *items, int count, const int *limits,
+        int eos, int (*accepted)[DS4_SPEC_BLOCK_MAX], int *n_accepted, char *err, size_t errlen) {
+    ds4_engine *e = items[0].session->engine;
+    if (!ds41_spec_batch_supported(items, count, e))
+        return ds4_sessions_speculate_ordered(items, count, limits, eos, accepted, n_accepted, err, errlen);
+    ds41_proposal p[DS4_TP_BATCH_MAX_ROWS];
+    const int spare = DS4_TP_BATCH_MAX_ROWS - count;
+    for (int i = 0; i < count; i++) {
+        ds4_session *s = items[i].session;
+        const int budget = spare / count + (i < spare % count ? 1 : 0);
+        int cap = 1 + budget;
+        if (cap > limits[i]) cap = limits[i];
+        const int rc = cap > 1 ? ds41_session_propose(s, items[i].token, cap, eos, false,
+            DS4_THINK_HIGH, budget >= 2, 0.0f, 0, 1.0f, 0.0f, NULL, false, &p[i]) : 0;
+        if (rc == -1) {
+            snprintf(err, errlen, "V4.1 DSpark batch draft failed");
+            goto fail;
+        }
+        /* A cancelled member still decodes its fed token: the other members'
+         * requests must not fail with it.  The caller sees the cancellation. */
+        if (rc != 1) {
+            p[i].count = 1;
+            p[i].drafted = 0;
+            p[i].lookup_only = false;
+            p[i].tokens[0] = items[i].token;
+        }
+    }
+    if (count == 1 && p[0].count == 1) {
+        if (ds4_session_eval(items[0].session, items[0].token, err, errlen)) goto fail;
+        accepted[0][0] = items[0].token;
+        n_accepted[0] = 1;
+        return 0;
+    }
+
+    ds41_gpu_graph *graphs[DS4_TP_BATCH_MAX_ROWS];
+    int tokens[DS4_TP_BATCH_MAX_ROWS];
+    int rows = 0;
+    bool ok = true;
+    /* Block-start logits back the zero-prefix rewind, as in ds41_session_verify. */
+    for (int i = 0; ok && i < count; i++)
+        if (p[i].count > 1)
+            ok = ds4_gpu_tensor_write(items[i].session->ds41_graph.logits, 0,
+                items[i].session->logits, (uint64_t)DS4_N_VOCAB * sizeof(float)) != 0;
+    ok = ok && ds4_gpu_begin_commands();
+    for (int pass = 0; ok && pass < 2; pass++) {
+        for (int i = 0; ok && i < count; i++) {
+            ds41_gpu_graph *g = &items[i].session->ds41_graph;
+            const uint32_t n = p[i].count;
+            if ((n > 1) != (pass == 0)) continue;
+            if (n > 1) ok = ds41_dspark_verify_ready(g->dspark, g, n) &&
+                ds41_dspark_verify_rows(g->dspark, g, n, graphs + rows);
+            else graphs[rows] = g;
+            memcpy(tokens + rows, p[i].tokens, n * sizeof(tokens[0]));
+            rows += (int)n;
+        }
+    }
+    const double proposed = now_sec();
+    ok = ok && ds41_graph_step_batch(graphs, tokens, rows, (uint32_t)rows, &e->model, &e->weights);
+    if (ds4_gpu_commands_active() && !ds4_gpu_end_commands()) ok = false;
+    if (!ok) {
+        snprintf(err, errlen, "V4.1 DSpark batch verification failed");
+        goto fail;
+    }
+    for (int i = 0; i < count; i++) {
+        ds4_session *s = items[i].session;
+        ds41_gpu_graph *g = &s->ds41_graph;
+        const uint32_t n = p[i].count;
+        if (n == 1) {
+            if (!ds4_gpu_tensor_read(g->logits, 0, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float))) {
+                snprintf(err, errlen, "V4.1 batch logits read failed");
+                goto fail;
+            }
+            token_vec_push(&s->checkpoint, items[i].token);
+            s->checkpoint_valid = true;
+            accepted[i][0] = items[i].token;
+            n_accepted[i] = 1;
+            continue;
+        }
+        ds41_dspark *d = g->dspark;
+        if (!ds41_dspark_verify_read(d, g, n)) {
+            snprintf(err, errlen, "V4.1 batch verify read failed");
+            goto fail;
+        }
+        uint32_t keep = 1;
+        while (keep < n && sample_argmax(d->host_verified + (uint64_t)(keep - 1u) * DS4_N_VOCAB,
+                                         DS4_N_VOCAB) == p[i].tokens[keep]) keep++;
+        if (!ds41_session_commit(s, p[i].tokens, n, keep)) {
+            snprintf(err, errlen, "V4.1 batch verify commit failed");
+            goto fail;
+        }
+        ds41_session_note_verified(s, &p[i], keep, proposed);
+        if (ds4_dspark_stats_enabled()) s->dspark_stats.total_ms += (now_sec() - p[i].started) * 1000;
+        memcpy(accepted[i], p[i].tokens, keep * sizeof(int));
+        n_accepted[i] = (int)keep;
+    }
+    if (getenv("DS4_DSPARK_SPEC_LOG")) {
+        int committed = 0;
+        for (int i = 0; i < count; i++) committed += n_accepted[i];
+        fprintf(stderr, "ds4: V4.1 batch sessions=%d rows=%d committed=%d step=%.3f ms\n",
+                count, rows, committed, (now_sec() - proposed) * 1000);
+    }
+    return 0;
+fail:
+    if (ds4_gpu_commands_active()) (void)ds4_gpu_end_commands();
+    for (int i = 0; i < count; i++) ds4_session_invalidate(items[i].session);
+    return 1;
 }
 #endif
 

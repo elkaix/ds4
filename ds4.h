@@ -321,6 +321,8 @@ bool ds4_engine_glm_layer_payload_bytes(ds4_engine *e,
 int ds4_engine_model_id(ds4_engine *e);
 bool ds4_engine_is_glm_dsa(ds4_engine *e);
 bool ds4_engine_is_glm53(ds4_engine *e);
+/* Copy the DSpark drafter to the accelerator now instead of at the first draft. */
+bool ds4_engine_prepare_drafter(ds4_engine *e);
 bool ds4_engine_is_qwen4(ds4_engine *e);
 bool ds4_engine_is_qwen4_35b(ds4_engine *e);
 /* Qwen3.8 reasoning-effort system instruction for a think mode (NULL when none) */
@@ -434,7 +436,8 @@ void ds4_session_set_display_progress(ds4_session *s, ds4_session_progress_fn fn
 /* Cooperative cancellation for ds4_session_sync(), which drains pending work
  * before returning DS4_SESSION_SYNC_INTERRUPTED. A complete prefix may remain
  * usable, but a partial layer-major pass is invalidated and the next sync
- * rebuilds it. Do not assume an interrupted session can be saved or decoded. */
+ * rebuilds it. Save or decode an interrupted session only when
+ * ds4_session_checkpoint_valid() is true (V4.1 drains to a finished prefix). */
 void ds4_session_set_cancel(ds4_session *s, ds4_session_cancel_fn fn, void *ud);
 void ds4_session_report_progress(ds4_session *s, const char *event, int current, int total);
 /* Distributed coordinator sessions return 1 when the full layer route is
@@ -571,6 +574,18 @@ int ds4_sessions_eval_batch(ds4_decode_item *items, int count,
 int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *items, int count,
                                                int (*accepted)[2], int *n_accepted,
                                                char *err, size_t errlen);
+/* One speculative cycle for a batch of sessions, committing up to
+ * DS4_SPEC_BLOCK_MAX tokens each (DeepSeek V4.1 with DSpark: drafter and
+ * prompt-lookup drafts verified in one shared step; Qwen3.8 MTP: one draft).
+ * Acceptance is greedy: each item feeds its already sampled token and drafts
+ * are committed while they are the target's argmax.  limits[i] bounds the
+ * tokens committed for item i; accepted[i] lists them, the fed token first,
+ * and n_accepted[i] how many.  The session's logits then follow its last
+ * committed token.  Unsupported combinations run ordered cycles. */
+#define DS4_SPEC_BLOCK_MAX 8
+int ds4_sessions_eval_batch_speculative(ds4_decode_item *items, int count, const int *limits,
+                                        int eos_token, int (*accepted)[DS4_SPEC_BLOCK_MAX],
+                                        int *n_accepted, char *err, size_t errlen);
 /* Advance one resumed prefill suffix and an independent decode batch as one
  * scheduling step. Unsupported combinations use the ordinary serialized
  * session operations. */
@@ -630,6 +645,21 @@ bool ds4_engine_has_output_head(ds4_engine *e);
 bool ds4_engine_has_mtp(ds4_engine *e);
 int ds4_engine_mtp_draft_tokens(ds4_engine *e);
 bool ds4_engine_mtp_exact_sampling(ds4_engine *e);
+/* Qwen3.8 speculative-decode counters for /stats.  Not context-gated: when
+ * --mtp is set, active mirrors enabled.  Timing fields stay zero (not
+ * instrumented on Qwen).  committed counts accepted draft tokens. */
+typedef struct {
+    bool enabled;
+    bool active;
+    uint32_t max_ctx; /* always 0 on Qwen (no ceiling) */
+    int pos;
+    uint64_t cycles, accepted, committed;
+    uint64_t rows_cycles, batch_cycles;
+    double setup_ms, verify_ms, rollback_ms, draft_ms, total_ms;
+} ds4_qwen_mtp_stats;
+void ds4_session_qwen_mtp_stats(ds4_session *s, ds4_qwen_mtp_stats *out);
+/* "native-bf16" when embedded BF16 n-grams are open, "off" otherwise. */
+const char *ds4_engine_ple_mode(ds4_engine *e);
 const ds4_tokens *ds4_session_tokens(ds4_session *s);
 
 /* Low-level graph slice entry points used by distributed inference.  The

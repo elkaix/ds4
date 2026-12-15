@@ -461,8 +461,47 @@ int ds4_gpu_qwen4_batch_mm_q8_tensor(
         const void *model_map, uint64_t model_size, uint64_t weight_offset,
         uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows);
 uint64_t ds4_gpu_recommended_working_set_size(void);
+uint64_t ds4_gpu_current_allocated_size(void);
+int ds4_gpu_thermal_state(void); /* 0 nominal 1 fair 2 serious 3 critical, -1 n/a */
+const char *ds4_gpu_tensor_route_name(void);
 uint32_t ds4_gpu_stream_expert_cache_configured_count(void);
 uint32_t ds4_gpu_stream_expert_cache_current_count(void);
+typedef struct ds4_gpu_stream_expert_stats {
+    uint32_t enabled;
+    uint32_t budget;
+    uint32_t entries;
+    uint64_t expert_bytes;
+    uint64_t cache_bytes;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t evictions;
+    uint64_t buffer_allocs;
+    uint64_t buffer_reuses;
+    uint64_t pread_bytes;
+    double   pread_ms;
+    uint64_t decode_tokens;
+    uint64_t selected_calls;
+    double   selected_sync_ms;
+    double   selected_copy_ms;
+    double   selected_bind_ms;
+    uint64_t load_calls;
+    double   load_prepare_ms;
+    double   load_pread_ms;
+    double   load_install_ms;
+    uint64_t reuse_scan_calls;
+    double   reuse_scan_ms;
+    uint64_t all_resident_layers;
+    uint64_t mixed_layers;
+    uint64_t all_missing_layers;
+    uint64_t handshake_layers;
+    double   handshake_wait_ms;
+    double   handshake_service_ms;
+} ds4_gpu_stream_expert_stats;
+int ds4_gpu_stream_expert_cache_stats(ds4_gpu_stream_expert_stats *out);
+#ifdef __APPLE__
+int ds4_gpu_dsv41_stream_handshake_enabled(void);
+int ds4_gpu_dsv41_stream_handshake_signal(const ds4_gpu_tensor *selected, uint32_t n_expert);
+#endif
 typedef struct ds4_gpu_stream_expert_table {
     const void *model_map;
     uint64_t    model_size;
